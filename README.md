@@ -145,6 +145,53 @@ WebSocket through Cloudflare, with the same pinned TLS inside it: Cloudflare car
 can't read or change it. Changing the address keeps the pairing, and the app only accepts the
 server it paired with, so a wrong address can't stand in for it.
 
+### On your phone
+
+The iOS and Android apps manage the bots on a dumBot server (there are no bots on the phone).
+Connect with the server's address and approve the code with `dumbot server approve <code>`,
+as for the desktop app. From the phone you can see each bot's status, read its files and
+runs, message a run, answer its permission requests, stop or start runs, remove wake-ups, and
+create or delete bots. Bots use the opencode setup the desktop app last sent the server.
+
+The apps aren't in the App Store or Google Play yet; install them by hand from the
+[releases page](https://github.com/vangheem/dumbot/releases).
+
+**Android** (8.0 or newer):
+
+1. On the phone, open the release page and download `dumbot-android.apk`.
+2. Open it. Android asks to allow installing apps from your browser (or Files app): allow it,
+   go back and tap **Install**. Play Protect may warn about an unknown developer; choose
+   **Install anyway**.
+
+Or from a computer with `adb` and USB debugging on: `adb install -r dumbot-android.apk`.
+Releases signed with a different key than the one installed (debug-signed builds) won't
+install over it: uninstall dumBot first (pairing is redone on the next connect).
+
+**iOS** (16 or newer): `dumbot-ios.ipa` is unsigned, so iOS won't install it as it is. Either:
+
+- Sign it as you install it with [Sideloadly](https://sideloadly.io) or
+  [AltStore](https://altstore.io) and your Apple ID. A free Apple ID's install lasts 7 days
+  (AltStore refreshes it); a paid developer account's lasts a year. Then on the phone, trust
+  your Apple ID under Settings › General › VPN & Device Management, and turn on Developer Mode
+  (Settings › Privacy & Security) when asked.
+- Or build it signed on a Mac with Xcode, from a checkout of this repository:
+
+  ```sh
+  rustup target add aarch64-apple-ios
+  IOS_SIGN_IDENTITY="Apple Development: you@example.com (TEAMID)" \
+  IOS_PROVISIONING_PROFILE=~/Downloads/dumbot.mobileprovision \
+  IOS_BUNDLE_ID=com.example.dumbot make ios
+  xcrun devicectl device install app --device <device-id> mobile/target/ios/dumBot.app
+  ```
+
+  The profile (from the Apple developer site, or one Xcode made for any app with that bundle
+  id) must cover the bundle id and your phone; `xcrun devicectl list devices` shows the id.
+
+**iOS simulator**: unzip `dumbot-ios-simulator.app.zip` and
+`xcrun simctl install booted dumBot.app`.
+
+Allow dumBot on the local network when iOS asks, if your server is on your network.
+
 ## Browser automation with browse
 
 Most useful bots work on websites: your email, a fantasy league, a store, an admin
@@ -306,15 +353,30 @@ cargo run -- --snap out.png --scene demo --size 1440x900 --theme dark
 - `src/mcp.rs`: bot-only MCP servers.
 - `src/store.rs`: app settings (`~/.local/share/dumbot/state.json`).
 - `src/update.rs`, `src/appbundle.rs`: self-update and the macOS app bundle.
+- `mobile/`: the phone apps, a workspace of its own on a newer Rune (with Android). The UI is
+  `mobile/src/lib.rs`, on the same `api` requests as the desktop app. Android runs it in
+  Rune's Android host (`RuneActivity`); iOS in a small UIKit shell (`mobile/ios/Host.swift`,
+  scene-based, with the keyboard) that drives `rune::embed::LayerHost` (`mobile/src/ios.rs`).
+
+```sh
+cd mobile && cargo run                 # a phone-sized window on the desktop
+cargo run -- --snap out.png --scene bot
+make android                           # mobile/dist/dumbot-android.apk (ANDROID_HOME, an NDK, kotlinc)
+make ios                               # mobile/dist/dumbot-ios.ipa; IOS_SIGN_IDENTITY and
+                                       # IOS_PROVISIONING_PROFILE sign it
+make ios-sim                           # for the iOS simulator
+```
 
 ## Releasing
 
 Run the **Release new version** workflow (`gh workflow run bump-version.yml -f bump=patch`).
 It bumps the version, tags `vX.Y.Z`, and the release workflow builds macOS and Linux
-binaries, publishes the GitHub release, and updates the formula in
+binaries and the phone apps, publishes the GitHub release, and updates the formula in
 [vangheem/homebrew-tap](https://github.com/vangheem/homebrew-tap). Every push to `main` also
 refreshes a rolling `latest` prerelease. It needs the `RELEASE_DEPLOY_KEY` and
-`HOMEBREW_TAP_DEPLOY_KEY` secrets, as gitsnack does.
+`HOMEBREW_TAP_DEPLOY_KEY` secrets, as gitsnack does. With `ANDROID_KEYSTORE_B64` (a base64
+keystore), `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS` the APK is signed with that key
+instead of a debug one, so updates install over it.
 
 ## License
 

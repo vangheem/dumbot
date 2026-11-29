@@ -479,6 +479,11 @@ impl Server {
     /// server can't change between showing the code and its approval.
     pub fn pair(&self) -> Result<(Server, Option<String>)> {
         let name = crate::container::command_output("hostname", &[]).unwrap_or_default();
+        self.pair_as(&name)
+    }
+
+    /// `pair`, with the name the server lists this app under.
+    pub fn pair_as(&self, name: &str) -> Result<(Server, Option<String>)> {
         let (reply, fp) = self.exchange(
             &json!({ "op": "hello", "name": name }),
             Duration::from_secs(10),

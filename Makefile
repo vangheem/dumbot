@@ -1,7 +1,7 @@
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
-.PHONY: run build install test check lint fmt clean
+.PHONY: run build install test check lint fmt clean android ios ios-sim
 
 run:
 	cargo run
@@ -27,3 +27,13 @@ fmt:
 
 clean:
 	cargo clean
+
+# The phone apps (mobile/build.sh), into mobile/dist.
+android:
+	mobile/build.sh android
+
+ios:
+	mobile/build.sh ios
+
+ios-sim:
+	mobile/build.sh ios-sim

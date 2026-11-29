@@ -1,0 +1,1475 @@
+//! dumBot on a phone (iOS and Android): manages the bots on a dumBot server. There are no
+//! local bots here; the app pairs with a server (see `dumbot::remote`) and sends it the same
+//! requests the desktop app does (see `dumbot::api`).
+//!
+//! Screens: connect (pairing), the bot list, a bot (its run, files and schedule), a new bot.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use dumbot::api::{self, Backend, Change, Request, SessionAction};
+use dumbot::bots::{self, Bot};
+use dumbot::opencode::{self, Entry, Snapshot};
+use dumbot::remote::{self, Server};
+use dumbot::schedule;
+use dumbot::store::Store;
+use rune::{AppSpec, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, Waker, col, el, row, text};
+#[cfg(target_os = "ios")]
+mod ios;
+
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, Markdown, SegmentedControl, Spinner, TextArea,
+    TextInput,
+};
+
+type Job = Box<dyn FnOnce(&mut App, &mut Tx) + Send>;
+
+/// How often the server's bots are re-read.
+const SCAN_SECS: f64 = 5.0;
+
+#[derive(Clone, PartialEq)]
+enum Screen {
+    Bots,
+    Bot(String),
+    NewBot,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Run,
+    Files,
+    Schedule,
+}
+
+/// Pairing with a server: the address typed in, and the code to approve once it asked.
+struct Connect {
+    addr: TextEdit,
+    pinned: Option<Server>,
+    code: Option<String>,
+    busy: bool,
+    error: Option<String>,
+}
+
+struct App {
+    store: Store,
+    jobs: (Sender<Job>, Receiver<Job>),
+    waker: Option<Waker>,
+    /// The paired server; the connect screen shows until there is one.
+    backend: Option<Backend>,
+    connect: Connect,
+    next_pair: f64,
+    screen: Screen,
+    tab: Tab,
+    bots: BTreeMap<String, Bot>,
+    /// Sessions being worked in.
+    active: HashSet<String>,
+    /// Bots whose run is being started, with the step it's on (by this app or the server).
+    starting: BTreeMap<String, String>,
+    browser: Option<dumbot::browser::Info>,
+    server_error: Option<String>,
+    status_inflight: bool,
+    next_scan: f64,
+    files: Vec<(String, String)>,
+    file: Option<String>,
+    /// The run shown; the bot's latest when unset.
+    run: Option<String>,
+    chats: HashMap<String, Snapshot>,
+    chat_error: Option<String>,
+    chat_inflight: bool,
+    next_chat_poll: f64,
+    composer: TextEdit,
+    busy: bool,
+    new_name: TextEdit,
+    new_purpose: TextEdit,
+    confirm_delete: bool,
+    toast: Option<(String, bool)>,
+    toast_until: Option<f64>,
+}
+
+fn init() -> App {
+    let store = Store::load();
+    let addr = store
+        .remote
+        .as_ref()
+        .map_or(String::new(), |r| r.addr.clone());
+    App {
+        backend: store.remote.clone().map(Backend::Remote),
+        store,
+        jobs: channel(),
+        waker: None,
+        connect: Connect {
+            addr: TextEdit::new(addr),
+            pinned: None,
+            code: None,
+            busy: false,
+            error: None,
+        },
+        next_pair: 0.0,
+        screen: Screen::Bots,
+        tab: Tab::Run,
+        bots: BTreeMap::new(),
+        active: HashSet::new(),
+        starting: BTreeMap::new(),
+        browser: None,
+        server_error: None,
+        status_inflight: false,
+        next_scan: 0.0,
+        files: Vec::new(),
+        file: None,
+        run: None,
+        chats: HashMap::new(),
+        chat_error: None,
+        chat_inflight: false,
+        next_chat_poll: 0.0,
+        composer: TextEdit::new(""),
+        busy: false,
+        new_name: TextEdit::new(""),
+        new_purpose: TextEdit::new(""),
+        confirm_delete: false,
+        toast: None,
+        toast_until: None,
+    }
+}
+
+impl App {
+    /// Runs `work` on a thread and `done` with its result on the UI thread.
+    fn bg<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut App, T, &mut Tx) + Send + 'static,
+    ) {
+        let (sender, waker) = (self.jobs.0.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let out = work();
+            let _ = sender.send(Box::new(move |s: &mut App, tx: &mut Tx| done(s, out, tx)));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Calls the server on a thread; errors become a toast.
+    fn call<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        req: Request,
+        done: impl FnOnce(&mut App, T, &mut Tx) + Send + 'static,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bg(
+            move || backend.call::<T>(req),
+            |s, res, tx| match res {
+                Ok(v) => done(s, v, tx),
+                Err(e) => s.notify(format!("{e:#}"), true),
+            },
+        );
+    }
+
+    fn notify(&mut self, msg: impl Into<String>, error: bool) {
+        self.toast = Some((msg.into(), error));
+        self.toast_until = None;
+    }
+
+    fn wake(&self) {
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    fn selected(&self) -> Option<&str> {
+        match &self.screen {
+            Screen::Bot(slug) => Some(slug),
+            _ => None,
+        }
+    }
+
+    fn bot(&self) -> Option<&Bot> {
+        self.bots.get(self.selected()?)
+    }
+
+    fn session_id(&self) -> Option<String> {
+        let bot = self.bot()?;
+        self.run
+            .clone()
+            .filter(|id| bot.runs.iter().any(|r| &r.session == id))
+            .or_else(|| bot.last_session().map(str::to_string))
+    }
+
+    fn is_running(&self, bot: &Bot) -> bool {
+        bot.last_session()
+            .is_some_and(|id| self.active.contains(id))
+    }
+
+    fn open_bot(&mut self, slug: &str) {
+        self.screen = Screen::Bot(slug.to_string());
+        self.tab = Tab::Run;
+        self.run = None;
+        self.file = None;
+        self.files.clear();
+        self.chat_error = None;
+        self.composer = TextEdit::new("");
+        self.confirm_delete = false;
+        self.next_chat_poll = 0.0;
+        self.reload_files();
+    }
+
+    /// Back one screen; false on the bot list (the system takes it).
+    fn back(&mut self) -> bool {
+        if self.confirm_delete {
+            self.confirm_delete = false;
+            return true;
+        }
+        if self.screen == Screen::Bots {
+            return false;
+        }
+        self.screen = Screen::Bots;
+        true
+    }
+
+    fn reload_files(&mut self) {
+        let Some(slug) = self.selected().map(str::to_string) else {
+            return;
+        };
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bg(
+            move || {
+                let files =
+                    backend.call::<Vec<(String, String)>>(Request::Files { slug: slug.clone() });
+                (slug, files)
+            },
+            |s, (slug, res), _| {
+                if let Ok(files) = res
+                    && s.selected() == Some(slug.as_str())
+                {
+                    if s.file
+                        .as_ref()
+                        .is_none_or(|f| !files.iter().any(|x| &x.0 == f))
+                    {
+                        s.file = files.first().map(|f| f.0.clone());
+                    }
+                    s.files = files;
+                }
+            },
+        );
+    }
+
+    // ---- pairing ------------------------------------------------------------------------
+
+    fn try_connect(&mut self) {
+        let c = &mut self.connect;
+        if c.busy {
+            return;
+        }
+        let addr = c.addr.text.trim();
+        if addr.is_empty() {
+            c.error = Some("Enter the server's address.".into());
+            return;
+        }
+        let addr = remote::normalize_addr(addr);
+        if c.pinned.as_ref().is_some_and(|p| p.addr != addr) {
+            c.pinned = None;
+            c.code = None;
+        }
+        // A new address for the server this app was paired with keeps its key.
+        let known = self
+            .store
+            .remote
+            .as_ref()
+            .and_then(|r| r.fingerprint.clone());
+        let server = c.pinned.clone().unwrap_or(Server {
+            addr,
+            fingerprint: known,
+        });
+        c.busy = true;
+        c.error = None;
+        self.bg(
+            move || server.pair_as(device_name()),
+            |s, res, tx| {
+                let c = &mut s.connect;
+                c.busy = false;
+                match res {
+                    Ok((pinned, Some(code))) => {
+                        c.pinned = Some(pinned);
+                        c.code = Some(code);
+                        s.next_pair = tx.clock() + 2.0;
+                        tx.wake_after(Duration::from_secs(2));
+                    }
+                    Ok((pinned, None)) => s.connected(pinned),
+                    Err(e) => c.error = Some(format!("{e:#}")),
+                }
+            },
+        );
+    }
+
+    fn connected(&mut self, server: Server) {
+        self.connect.pinned = None;
+        self.connect.code = None;
+        self.store.remote = Some(server.clone());
+        if let Err(e) = self.store.save() {
+            self.notify(format!("Couldn't save the server: {e}"), true);
+        }
+        self.notify(format!("Connected to {}.", server.addr), false);
+        self.backend = Some(Backend::Remote(server));
+        self.next_scan = 0.0;
+        self.wake();
+    }
+
+    fn disconnect(&mut self) {
+        self.backend = None;
+        self.store.remote = None;
+        let _ = self.store.save();
+        self.bots.clear();
+        self.active.clear();
+        self.starting.clear();
+        self.chats.clear();
+        self.browser = None;
+        self.server_error = None;
+        self.screen = Screen::Bots;
+    }
+
+    // ---- runs ---------------------------------------------------------------------------
+
+    fn start_run(&mut self, slug: String, reason: String, message: Option<String>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.starting.insert(slug.clone(), "Starting".into());
+        let (sender, waker, s2) = (self.jobs.0.clone(), self.waker.clone(), slug.clone());
+        let step = move |step: &str| {
+            let (slug, step) = (s2.clone(), step.to_string());
+            let _ = sender.send(Box::new(move |s: &mut App, _: &mut Tx| {
+                s.starting.insert(slug, step);
+            }));
+            if let Some(w) = &waker {
+                w();
+            }
+        };
+        let s3 = slug.clone();
+        self.bg(
+            move || {
+                let req = Request::StartRun {
+                    slug: s3,
+                    reason,
+                    notes: Vec::new(),
+                    message,
+                };
+                backend.call_with::<String>(req, &step)
+            },
+            move |s, res, tx| {
+                s.starting.remove(&slug);
+                match res {
+                    Ok(id) => {
+                        s.active.insert(id);
+                        s.next_scan = 0.0;
+                        if s.selected() == Some(slug.as_str()) {
+                            s.run = None;
+                            s.next_chat_poll = 0.0;
+                        }
+                        tx.wake_after(Duration::from_millis(300));
+                    }
+                    Err(e) => s.notify(format!("Couldn't start {slug}: {e:#}"), true),
+                }
+            },
+        );
+    }
+
+    fn run_now(&mut self) {
+        if let Some(slug) = self.selected().map(str::to_string) {
+            let msg = self.composer.text.trim().to_string();
+            self.composer = TextEdit::new("");
+            self.start_run(
+                slug,
+                "started by the user".into(),
+                (!msg.is_empty()).then_some(msg),
+            );
+        }
+    }
+
+    fn send_composer(&mut self) {
+        let text = self.composer.text.trim().to_string();
+        if text.is_empty() || self.busy {
+            return;
+        }
+        if self.session_id().is_none() {
+            return self.run_now();
+        }
+        self.composer = TextEdit::new("");
+        self.session_call(SessionAction::Prompt { text });
+    }
+
+    fn session_call(&mut self, action: SessionAction) {
+        let (Some(slug), Some(session)) = (self.selected().map(str::to_string), self.session_id())
+        else {
+            return;
+        };
+        self.busy = true;
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bg(
+            move || {
+                backend.call::<()>(Request::Session {
+                    slug,
+                    session,
+                    action,
+                })
+            },
+            |s, res, tx| {
+                s.busy = false;
+                s.next_chat_poll = 0.0;
+                s.next_scan = 0.0;
+                tx.wake_after(Duration::from_millis(300));
+                if let Err(e) = res {
+                    s.notify(format!("{e:#}"), true);
+                }
+            },
+        );
+    }
+
+    fn create_bot(&mut self) {
+        let (name, purpose) = (
+            self.new_name.text.trim().to_string(),
+            self.new_purpose.text.clone(),
+        );
+        if purpose.trim().is_empty() {
+            return self.notify("Describe what the bot is for.", true);
+        }
+        self.busy = true;
+        let req = Request::Create {
+            name: name.clone(),
+            purpose,
+        };
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bg(
+            move || backend.call::<String>(req),
+            move |s, res, _| {
+                s.busy = false;
+                match res {
+                    Ok(slug) => {
+                        s.new_name = TextEdit::new("");
+                        s.new_purpose = TextEdit::new("");
+                        s.bots.entry(slug.clone()).or_insert_with(|| Bot {
+                            name,
+                            ..Bot::default()
+                        });
+                        s.open_bot(&slug);
+                        s.start_run(
+                            slug,
+                            "first run. You were just created: read your purpose, work out how \
+                             you'll do the job, rewrite AGENTS.md to match, do a first pass of \
+                             the work if it makes sense, and schedule your next run."
+                                .into(),
+                            None,
+                        );
+                    }
+                    Err(e) => s.notify(format!("Couldn't create the bot: {e:#}"), true),
+                }
+            },
+        );
+    }
+
+    fn delete_bot(&mut self) {
+        let Some(slug) = self.selected().map(str::to_string) else {
+            return;
+        };
+        self.confirm_delete = false;
+        self.screen = Screen::Bots;
+        self.bots.remove(&slug);
+        self.call(Request::Delete { slug }, |s: &mut App, (), _| {
+            s.next_scan = 0.0;
+            s.notify("Bot deleted.", false);
+        });
+    }
+
+    fn remove_wakeup(&mut self, item: schedule::Item) {
+        let Some(slug) = self.selected().map(str::to_string) else {
+            return;
+        };
+        let req = Request::UpdateBot {
+            slug: slug.clone(),
+            change: Change::RemoveWakeup(item),
+        };
+        self.call(req, move |s: &mut App, bot: Bot, _| {
+            s.bots.insert(slug, bot);
+        });
+    }
+
+    /// Opens the server browser (for a bot's sign-in or 2FA) in the phone's browser, through
+    /// a port on this phone's loopback carried over the paired connection.
+    fn open_server_browser(&mut self, tx: &mut Tx) {
+        let Some(Backend::Remote(server)) = &self.backend else {
+            return;
+        };
+        match dumbot::view::local_port(server) {
+            Ok(port) => {
+                if let Err(e) = tx.open_url(&dumbot::view::url(port)) {
+                    self.notify(format!("Couldn't open the server browser: {e:?}"), true);
+                }
+            }
+            Err(e) => self.notify(format!("Couldn't reach the server browser: {e:#}"), true),
+        }
+    }
+}
+
+/// What the server lists this app as.
+fn device_name() -> &'static str {
+    if cfg!(target_os = "ios") {
+        "dumBot on iOS"
+    } else if cfg!(target_os = "android") {
+        "dumBot on Android"
+    } else {
+        "dumBot mobile"
+    }
+}
+
+fn setup(s: &mut App, waker: Waker) {
+    s.waker = Some(waker);
+}
+
+fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    while let Ok(job) = s.jobs.1.try_recv() {
+        job(s, tx);
+        changed = true;
+    }
+    let live = rune::tooling::headless_run().is_none();
+    if s.connect.code.is_some() && !s.connect.busy && now >= s.next_pair {
+        s.try_connect();
+    }
+    if !s.starting.is_empty() {
+        tx.wake_after(Duration::from_millis(500));
+    }
+    if live
+        && now >= s.next_scan
+        && !s.status_inflight
+        && let Some(backend) = s.backend.clone()
+    {
+        s.next_scan = now + SCAN_SECS;
+        tx.wake_after(Duration::from_secs_f64(SCAN_SECS));
+        s.status_inflight = true;
+        s.bg(
+            move || backend.call::<api::Status>(Request::Status),
+            |s, res, _| {
+                s.status_inflight = false;
+                match res {
+                    Ok(st) => {
+                        s.server_error = None;
+                        if st.bots != s.bots {
+                            s.bots = st.bots;
+                        }
+                        s.active = st.active;
+                        // Starts this app made keep their own steps.
+                        for (slug, step) in st.starting {
+                            s.starting.entry(slug).or_insert(step);
+                        }
+                        s.browser = st.browser;
+                        if let Some(slug) = s.selected()
+                            && !s.bots.contains_key(slug)
+                        {
+                            s.screen = Screen::Bots;
+                        }
+                    }
+                    Err(e) => s.server_error = Some(format!("{e:#}")),
+                }
+            },
+        );
+    }
+    if let Some((_, error)) = &s.toast {
+        match s.toast_until {
+            None if *error => {}
+            None => {
+                s.toast_until = Some(now + 4.0);
+                tx.wake_after(Duration::from_secs(4));
+            }
+            Some(t) if now >= t => {
+                s.toast = None;
+                s.toast_until = None;
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    // Follow the shown run: quickly while it works, slowly otherwise.
+    if live
+        && let (Some(slug), Some(id), Some(backend)) = (
+            s.selected().map(str::to_string),
+            s.session_id(),
+            s.backend.clone(),
+        )
+        && !s.chat_inflight
+        && now >= s.next_chat_poll
+    {
+        s.chat_inflight = true;
+        let id2 = id.clone();
+        s.bg(
+            move || backend.call::<Snapshot>(Request::Snapshot { slug, session: id2 }),
+            move |s, res, tx| {
+                s.chat_inflight = false;
+                let running = match res {
+                    Ok(snap) => {
+                        s.chat_error = None;
+                        let running = snap.running;
+                        if s.chats.get(&id) != Some(&snap) {
+                            s.chats.insert(id, snap);
+                            s.reload_files();
+                        }
+                        running
+                    }
+                    Err(e) => {
+                        s.chat_error = Some(format!("{e:#}"));
+                        false
+                    }
+                };
+                let wait = if running { 1.0 } else { 5.0 };
+                s.next_chat_poll = tx.clock() + wait;
+                tx.wake_after(Duration::from_secs_f64(wait));
+            },
+        );
+    }
+    changed
+}
+
+/// Android's Back arrives as Escape.
+fn on_key(s: &mut App, ev: &KeyEvent, _: &mut Tx) -> bool {
+    ev.key == Key::Escape && s.backend.is_some() && s.back()
+}
+
+// ---------------------------------------------------------------------------------------- view
+
+fn view(s: &App, cx: &mut Cx<App>) -> El {
+    let k = rune_theme_opencode::kit(cx.system_dark()).clone();
+    let [top, right, bottom, left] = cx.safe_area();
+    let bottom = bottom.max(cx.keyboard_inset());
+    let body = match (&s.backend, &s.screen) {
+        (None, _) => connect_screen(s, &k),
+        (Some(_), Screen::Bots) => bots_screen(s, &k),
+        (Some(_), Screen::NewBot) => new_bot_screen(s, &k),
+        (Some(_), Screen::Bot(slug)) => match s.bots.get(slug) {
+            Some(bot) => bot_screen(s, &k, slug, bot),
+            None => bots_screen(s, &k),
+        },
+    };
+    let mut root = col()
+        .w_full()
+        .h_full()
+        .pt(top)
+        .pr(right)
+        .pb(bottom)
+        .pl(left)
+        .fill(k.c.bg_base)
+        .child(body);
+    if let Some((msg, err)) = &s.toast {
+        root = root.child(toast(&k, msg, *err));
+    }
+    rune_kit::root(root, Vec::new())
+}
+
+fn small(label: &str, v: ButtonVariant) -> Button {
+    Button::new(label)
+        .variant(v)
+        .control_size(ControlSize::Small)
+}
+
+/// A screen's header: an optional back button, the title, and actions on the right.
+fn header(k: &Kit, title: &str, back: bool, actions: Vec<El>) -> El {
+    let mut r = row().w_full().h(52.0).px(12.0).gap(8.0).items_center();
+    if back {
+        r = r.child(
+            small("‹ Bots", ButtonVariant::Ghost)
+                .on_press(|s: &mut App| {
+                    s.back();
+                })
+                .build(k),
+        );
+    }
+    r = r.child(
+        text(title.to_string())
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    for a in actions {
+        r = r.child(a);
+    }
+    r.border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+}
+
+fn scroller(child: El) -> El {
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(child)
+}
+
+fn muted(k: &Kit, t: impl Into<String>) -> El {
+    text(t.into()).font(k.ty.ui).color(k.c.text_muted).wrap()
+}
+
+fn error_text(k: &Kit, t: impl Into<String>) -> El {
+    text(t.into())
+        .font(k.ty.small)
+        .color(k.c.danger.fg)
+        .wrap()
+        .selectable(true)
+}
+
+fn connect_screen(s: &App, k: &Kit) -> El {
+    let c = &s.connect;
+    let mut body = col()
+        .w_full()
+        .padding(20.0)
+        .gap(14.0)
+        .child(text("dumBot").font(k.ty.body_medium).color(k.c.text_base))
+        .child(muted(
+            k,
+            "Connect to your dumBot server to manage its bots. Install one with \
+             `dumbot install-server` on a computer that stays on. The address is host or \
+             host:port, or wss://… for a server behind a Cloudflare tunnel.",
+        ))
+        .child(
+            TextInput::new(&c.addr)
+                .label("Server address")
+                .placeholder("192.168.1.20 or wss://bots.example.com")
+                .width(None)
+                .on_edit(|s: &mut App| &mut s.connect.addr)
+                .on_submit(|s: &mut App, _| s.try_connect())
+                .build(k),
+        )
+        .child(
+            Button::new(if c.busy && c.code.is_none() {
+                "Connecting…"
+            } else {
+                "Connect"
+            })
+            .variant(ButtonVariant::Contrast)
+            .disabled(c.busy || c.code.is_some())
+            .on_press(|s: &mut App| s.try_connect())
+            .build(k),
+        );
+    if let Some(code) = &c.code {
+        let cmd = format!("dumbot server approve {code}");
+        body = body.child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .padding(12.0)
+                .radius(10.0)
+                .fill(k.c.layer_01)
+                .child(muted(
+                    k,
+                    "The server doesn't know this phone yet. To pair them, run this on the server:",
+                ))
+                .child(
+                    text(cmd.clone())
+                        .font(k.ty.mono)
+                        .color(k.c.text_base)
+                        .selectable(true)
+                        .wrap(),
+                )
+                .child(
+                    small("Copy", ButtonVariant::Outline)
+                        .on_press_tx(move |_: &mut App, tx| tx.copy(cmd.clone()))
+                        .build(k),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(Spinner::new().build(k))
+                        .child(
+                            text("Waiting for approval…")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                        ),
+                ),
+        );
+    }
+    if let Some(e) = &c.error {
+        body = body.child(error_text(k, e.clone()));
+    }
+    scroller(body)
+}
+
+fn bots_screen(s: &App, k: &Kit) -> El {
+    let now = bots::now();
+    let new = small("New bot", ButtonVariant::Contrast)
+        .on_press(|s: &mut App| s.screen = Screen::NewBot)
+        .build(k);
+    let mut list = col().w_full().padding(12.0).gap(8.0);
+    if let Some(e) = &s.server_error {
+        list = list.child(error_text(k, format!("Can't reach the server: {e}")));
+    }
+    if let Some(b) = &s.browser
+        && !b.handoffs.is_empty()
+    {
+        let what: Vec<&str> = b
+            .handoffs
+            .iter()
+            .map(|h| {
+                if h.title.is_empty() {
+                    h.url.as_str()
+                } else {
+                    h.title.as_str()
+                }
+            })
+            .collect();
+        list = list.child(
+            col()
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .radius(10.0)
+                .fill(k.c.warning.bg)
+                .child(
+                    text(format!(
+                        "A bot needs you in the server browser: {}",
+                        what.join(", ")
+                    ))
+                    .font(k.ty.ui)
+                    .color(k.c.warning.fg)
+                    .wrap(),
+                )
+                .child(
+                    small("Open server browser", ButtonVariant::Contrast)
+                        .on_press_tx(|s: &mut App, tx| s.open_server_browser(tx))
+                        .build(k),
+                ),
+        );
+    }
+    if s.bots.is_empty() && s.server_error.is_none() {
+        list = list.child(muted(k, "No bots yet. Tap New bot to make one."));
+    }
+    for (slug, bot) in &s.bots {
+        let status = if let Some(step) = s.starting.get(slug) {
+            format!("Starting: {step}")
+        } else if s.is_running(bot) {
+            "Running".to_string()
+        } else {
+            schedule::next_line(bot, now)
+        };
+        let slug2 = slug.clone();
+        list = list.child(
+            col()
+                .w_full()
+                .px(14.0)
+                .py(12.0)
+                .gap(4.0)
+                .radius(10.0)
+                .fill(k.c.layer_01)
+                .role("button")
+                .label(bot.name.clone())
+                .focusable(true)
+                .on_press(move |s: &mut App| s.open_bot(&slug2))
+                .child(
+                    text(bot.name.clone())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate(),
+                )
+                .child(
+                    text(status)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .truncate(),
+                )
+                .key(format!("bot/{slug}")),
+        );
+    }
+    let server = s
+        .store
+        .remote
+        .as_ref()
+        .map_or(String::new(), |r| r.addr.clone());
+    list = list.child(
+        row()
+            .w_full()
+            .pt(12.0)
+            .gap(8.0)
+            .items_center()
+            .child(
+                text(server)
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                small("Disconnect", ButtonVariant::GhostFaint)
+                    .on_press(|s: &mut App| s.disconnect())
+                    .build(k),
+            ),
+    );
+    col()
+        .w_full()
+        .h_full()
+        .child(header(k, "Bots", false, vec![new]))
+        .child(scroller(list))
+}
+
+fn new_bot_screen(s: &App, k: &Kit) -> El {
+    let body = col()
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .child(muted(
+            k,
+            "Give it a name and say what it's for. Its first run works out how to do the job, \
+             rewrites its own instructions and picks its schedule.",
+        ))
+        .child(
+            TextInput::new(&s.new_name)
+                .label("Name")
+                .placeholder("Inbox triager")
+                .width(None)
+                .on_edit(|s: &mut App| &mut s.new_name)
+                .build(k),
+        )
+        .child(
+            TextArea::new(&s.new_purpose)
+                .label("Purpose")
+                .placeholder("Every morning, check my Gmail, archive newsletters and summarize what needs a reply")
+                .auto_grow(4, 12)
+                .width(None)
+                .on_edit(|s: &mut App| &mut s.new_purpose)
+                .build(k),
+        )
+        .child(
+            Button::new(if s.busy { "Creating…" } else { "Create and run" })
+                .variant(ButtonVariant::Contrast)
+                .disabled(s.busy || s.new_purpose.text.trim().is_empty())
+                .on_press(|s: &mut App| s.create_bot())
+                .build(k),
+        );
+    col()
+        .w_full()
+        .h_full()
+        .child(header(k, "New bot", true, Vec::new()))
+        .child(scroller(body))
+}
+
+fn bot_screen(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
+    let delete = small("Delete", ButtonVariant::GhostFaint)
+        .on_press(|s: &mut App| s.confirm_delete = true)
+        .build(k);
+    let tabs = SegmentedControl::new(&["Run", "Files", "Schedule"], Some(s.tab as usize))
+        .width(None)
+        .on_pick(|s: &mut App, i, _: &mut Tx| {
+            s.tab = [Tab::Run, Tab::Files, Tab::Schedule][i];
+        })
+        .build(k);
+    let mut screen = col()
+        .w_full()
+        .h_full()
+        .child(header(k, &bot.name, true, vec![delete]))
+        .child(row().w_full().px(12.0).py(8.0).child(tabs));
+    if s.confirm_delete {
+        screen = screen.child(
+            col()
+                .w_full()
+                .mx(12.0)
+                .padding(12.0)
+                .gap(8.0)
+                .radius(10.0)
+                .fill(k.c.danger.bg)
+                .child(
+                    text(format!(
+                        "Delete {}? Its folder and runs are removed from the server.",
+                        bot.name
+                    ))
+                    .font(k.ty.ui)
+                    .color(k.c.danger.fg)
+                    .wrap(),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            small("Delete", ButtonVariant::Danger)
+                                .on_press(|s: &mut App| s.delete_bot())
+                                .build(k),
+                        )
+                        .child(
+                            small("Cancel", ButtonVariant::Ghost)
+                                .on_press(|s: &mut App| s.confirm_delete = false)
+                                .build(k),
+                        ),
+                ),
+        );
+    }
+    match s.tab {
+        Tab::Run => screen.child(run_tab(s, k, slug, bot)),
+        Tab::Files => screen.child(files_tab(s, k)),
+        Tab::Schedule => screen.child(schedule_tab(k, bot)),
+    }
+}
+
+fn run_tab(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
+    let id = s.session_id();
+    let snap = id.as_ref().and_then(|id| s.chats.get(id));
+    let running = snap.is_some_and(|c| c.running);
+    let now = bots::now();
+    let mut transcript = col().w_full().gap(10.0).padding(12.0);
+    if let Some(r) = id
+        .as_ref()
+        .and_then(|id| bot.runs.iter().find(|r| &r.session == id))
+    {
+        let mut line = schedule::when(r.started, now);
+        if let Some(u) = snap.map(|c| &c.usage) {
+            line.push_str(&format!(" · {}", usage_line(u)));
+        }
+        transcript = transcript.child(
+            text(line)
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap()
+                .key("usage"),
+        );
+    }
+    if let Some(step) = s.starting.get(slug) {
+        transcript = transcript.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(Spinner::new().build(k))
+                .child(
+                    text(format!("Starting: {step}"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .key("starting"),
+        );
+    }
+    if let Some(e) = s.chat_error.as_ref().filter(|_| snap.is_none()) {
+        transcript = transcript.child(error_text(k, format!("Can't read this run: {e}")));
+    }
+    match snap {
+        None if s.starting.contains_key(slug) => {}
+        None if id.is_none() => {
+            transcript = transcript.child(muted(
+                k,
+                "This bot hasn't run yet. Run it now, or message it below to start a run with your message.",
+            ));
+        }
+        None => transcript = transcript.child(Spinner::new().build(k)),
+        Some(snap) => {
+            for (i, e) in snap.entries.iter().enumerate() {
+                let e = match e {
+                    Entry::User(t) if t.starts_with(bots::RUN_PREFIX) => {
+                        let first = t.lines().next().unwrap_or_default();
+                        transcript = transcript.child(
+                            text(first.trim_start_matches(bots::RUN_PREFIX).to_string())
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_faint)
+                                .wrap()
+                                .key(format!("r{i}")),
+                        );
+                        match t.split_once(bots::MESSAGE_MARK) {
+                            Some((_, m)) => Entry::User(m.to_string()),
+                            None => continue,
+                        }
+                    }
+                    e => e.clone(),
+                };
+                transcript = transcript.child(entry(k, &e).key(format!("e{i}")));
+            }
+            for p in &snap.permissions {
+                transcript = transcript.child(permission(k, p));
+            }
+            if running {
+                transcript = transcript.child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(Spinner::new().build(k))
+                        .child(text("Working…").font(k.ty.small).color(k.c.text_faint)),
+                );
+            }
+        }
+    }
+    let mut actions = row().w_full().gap(6.0).items_center();
+    if bot.runs.len() > 1 {
+        actions = actions.child(
+            small("Older run", ButtonVariant::Ghost)
+                .on_press(|s: &mut App| s.step_run(-1))
+                .build(k),
+        );
+        actions = actions.child(
+            small("Newer", ButtonVariant::Ghost)
+                .on_press(|s: &mut App| s.step_run(1))
+                .build(k),
+        );
+    }
+    actions = actions.child(row().grow(1.0));
+    if running {
+        actions = actions.child(
+            small("Stop", ButtonVariant::Danger)
+                .on_press(|s: &mut App| s.session_call(SessionAction::Interrupt))
+                .build(k),
+        );
+    } else {
+        actions = actions.child(
+            small("Run now", ButtonVariant::Outline)
+                .disabled(s.starting.contains_key(slug))
+                .on_press(|s: &mut App| s.run_now())
+                .build(k),
+        );
+    }
+    actions = actions.child(
+        small("Send", ButtonVariant::Contrast)
+            .disabled(s.busy || s.composer.text.trim().is_empty())
+            .on_press(|s: &mut App| s.send_composer())
+            .build(k),
+    );
+    let composer = col()
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+        .child(
+            TextArea::new(&s.composer)
+                .placeholder("Message this run…")
+                .auto_grow(1, 6)
+                .width(None)
+                .on_edit(|s: &mut App| &mut s.composer)
+                .build(k),
+        )
+        .child(actions);
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(transcript),
+        )
+        .child(composer)
+}
+
+impl App {
+    /// Shows an older (`-1`) or newer (`1`) run of the bot.
+    fn step_run(&mut self, by: isize) {
+        let Some(bot) = self.bot() else { return };
+        let current = self.session_id();
+        let i = bot
+            .runs
+            .iter()
+            .position(|r| Some(&r.session) == current.as_ref())
+            .unwrap_or(0);
+        let j = (i as isize + by).clamp(0, bot.runs.len() as isize - 1) as usize;
+        self.run = bot.runs.get(j).map(|r| r.session.clone());
+        self.next_chat_poll = 0.0;
+    }
+}
+
+fn files_tab(s: &App, k: &Kit) -> El {
+    let mut names = row().w_full().gap(6.0).flex_wrap();
+    for (name, _) in &s.files {
+        let n = name.clone();
+        let v = if s.file.as_ref() == Some(name) {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Outline
+        };
+        names = names.child(
+            small(name, v)
+                .on_press(move |s: &mut App| s.file = Some(n.clone()))
+                .build(k),
+        );
+    }
+    let mut body = col().w_full().padding(12.0).gap(12.0).child(names);
+    match s.files.iter().find(|f| Some(&f.0) == s.file.as_ref()) {
+        Some((_, content)) => {
+            body = body.child(Markdown::new(content.clone()).selectable(true).build(k))
+        }
+        None if s.files.is_empty() => body = body.child(Spinner::new().build(k)),
+        None => {}
+    }
+    scroller(body)
+}
+
+fn schedule_tab(k: &Kit, bot: &Bot) -> El {
+    let now = bots::now();
+    let mut list = col().w_full().padding(12.0).gap(8.0);
+    list = list.child(muted(k, schedule::describe(bot, now)));
+    let items = schedule::items(bot);
+    if items.is_empty() {
+        list = list.child(muted(
+            k,
+            "No wake-ups. The bot runs only when you start it, until it schedules itself.",
+        ));
+    }
+    for (i, item) in items.into_iter().enumerate() {
+        let (kind, at, note) = schedule::item(bot, item, now);
+        let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(text(kind).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(at).font(k.ty.small).color(k.c.text_faint)),
+        );
+        if let Some(n) = note {
+            info = info.child(text(n).font(k.ty.small).color(k.c.text_muted).wrap());
+        }
+        list = list.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(12.0)
+                .items_center()
+                .radius(10.0)
+                .fill(k.c.layer_01)
+                .child(info)
+                .child(
+                    small("Remove", ButtonVariant::GhostFaint)
+                        .on_press(move |s: &mut App| s.remove_wakeup(item))
+                        .build(k),
+                )
+                .key(format!("wake/{i}")),
+        );
+    }
+    scroller(list)
+}
+
+/// `15.7k in · 33 out · $0.002`.
+fn usage_line(u: &opencode::Usage) -> String {
+    let n = |v: u64| match v {
+        0..1_000 => v.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", v as f64 / 1e3),
+        _ => format!("{:.2}M", v as f64 / 1e6),
+    };
+    let mut line = format!(
+        "{} in · {} out",
+        n(u.input + u.cache_read + u.cache_write),
+        n(u.output + u.reasoning)
+    );
+    if let Some(m) = &u.model {
+        line = format!("{} · {line}", m.id);
+    }
+    if u.cost > 0.0 {
+        line.push_str(&format!(" · ${:.3}", u.cost));
+    }
+    line
+}
+
+fn entry(k: &Kit, e: &Entry) -> El {
+    match e {
+        Entry::User(t) => row().w_full().child(row().grow(1.0)).child(
+            col()
+                .max_w(300.0)
+                .px(12.0)
+                .py(8.0)
+                .radius(10.0)
+                .fill(k.c.bg_accent)
+                .child(
+                    text(t.clone())
+                        .font(k.ty.body)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .selectable(true),
+                ),
+        ),
+        Entry::Text(t) => col()
+            .w_full()
+            .child(Markdown::new(t.clone()).selectable(true).build(k)),
+        Entry::Reasoning(t) => text(t.clone())
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .wrap()
+            .max_lines(3),
+        Entry::Tool {
+            name,
+            summary,
+            status,
+        } => {
+            let ink = if status == "error" {
+                k.c.danger.fg
+            } else {
+                k.c.text_muted
+            };
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(text(format!("▸ {name}")).font(k.ty.small_medium).color(ink))
+                .child(
+                    text(summary.clone())
+                        .font(k.ty.mono)
+                        .color(k.c.text_faint)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+        }
+        Entry::Shell { command, status } => text(format!("$ {command}  ({status})"))
+            .font(k.ty.mono)
+            .color(k.c.text_muted)
+            .truncate(),
+        Entry::Error(e) => error_text(k, e.clone()),
+    }
+}
+
+fn permission(k: &Kit, p: &opencode::Permission) -> El {
+    let btn = |label: &'static str, decision: &'static str, v: ButtonVariant| {
+        let id = p.id.clone();
+        small(label, v)
+            .on_press(move |s: &mut App| {
+                s.session_call(SessionAction::Permission {
+                    request: id.clone(),
+                    decision: decision.into(),
+                })
+            })
+            .build(k)
+    };
+    let what = if p.message.is_empty() {
+        format!("{}: {}", p.action, p.resources.join(", "))
+    } else {
+        p.message.clone()
+    };
+    col()
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(k.c.warning.bg)
+        .child(
+            text(format!("Permission requested — {what}"))
+                .font(k.ty.ui)
+                .color(k.c.warning.fg)
+                .wrap(),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .flex_wrap()
+                .child(btn("Allow once", "once", ButtonVariant::Contrast))
+                .child(btn("Always", "always", ButtonVariant::Outline))
+                .child(btn("Reject", "reject", ButtonVariant::Ghost)),
+        )
+        .key(format!("perm/{}", p.id))
+}
+
+fn toast(k: &Kit, msg: &str, error: bool) -> El {
+    let c = if error { &k.c.danger } else { &k.c.success };
+    let card = row()
+        .key("toast")
+        .px(14.0)
+        .py(10.0)
+        .gap(10.0)
+        .items_center()
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, c.border)
+        .child(el().size(8.0, 8.0).radius(4.0).fill(c.icon))
+        .child(
+            text(msg.to_string())
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .wrap()
+                .selectable(true)
+                .shrink(),
+        )
+        .on_press(|s: &mut App| s.toast = None)
+        .pin(None, Some(12.0), Some(24.0), Some(12.0));
+    k.elevate(card, &k.elevation.overlay)
+}
+
+/// Where this app keeps its key and the server it's paired with: the app's own storage.
+fn use_app_storage() {
+    let dir = if cfg!(target_os = "android") {
+        // The process is named after the package; its private files live under it.
+        let cmdline = std::fs::read("/proc/self/cmdline").unwrap_or_default();
+        let pkg = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().unwrap_or_default())
+            .to_string();
+        Some(std::path::PathBuf::from(format!(
+            "/data/data/{pkg}/files/dumbot"
+        )))
+    } else if cfg!(target_os = "ios") {
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Library/Application Support/dumbot"))
+    } else {
+        None
+    };
+    if let Some(dir) = dir
+        && std::env::var_os("DUMBOT_DATA_DIR").is_none()
+    {
+        // SAFETY: at startup, before any other thread reads the environment.
+        unsafe { std::env::set_var("DUMBOT_DATA_DIR", dir) };
+    }
+}
+
+fn demo(s: &mut App) {
+    s.backend = Some(Backend::Remote(Server {
+        addr: "home.lan:7457".into(),
+        fingerprint: None,
+    }));
+    s.store.remote = Some(Server {
+        addr: "home.lan:7457".into(),
+        fingerprint: None,
+    });
+    let bot = |name: &str| Bot {
+        name: name.into(),
+        every: Some(6 * 3600),
+        every_next: Some(bots::now() + 3600),
+        ..Bot::default()
+    };
+    s.bots.insert("inbox-triager".into(), bot("Inbox triager"));
+    s.bots
+        .insert("fantasy-football".into(), bot("Fantasy football"));
+    s.starting
+        .insert("fantasy-football".into(), "Building the bot image".into());
+}
+
+fn spec() -> AppSpec<App> {
+    AppSpec {
+        scenes: &[
+            ("connect", |s: &mut App| {
+                s.backend = None;
+                s.connect.addr = TextEdit::new("home.lan");
+                s.connect.code = Some("ABCD-EFGH".into());
+            }),
+            ("bots", demo),
+            ("new-bot", |s: &mut App| {
+                demo(s);
+                s.screen = Screen::NewBot;
+            }),
+            ("bot", |s: &mut App| {
+                demo(s);
+                s.screen = Screen::Bot("inbox-triager".into());
+            }),
+        ],
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        ..AppSpec::new("dumBot", (390.0, 844.0), init, view)
+    }
+}
+
+/// Android (through Rune's own host) and the desktop preview. iOS starts from its shell
+/// instead (see `ios`).
+pub fn start() {
+    use_app_storage();
+    rune::App::new(spec()).run();
+}
+
+rune::android_main!(start);
