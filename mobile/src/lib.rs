@@ -13,7 +13,7 @@ use dumbot::bots::{self, Bot};
 use dumbot::opencode::{self, Entry, Snapshot};
 use dumbot::remote::{self, Server};
 use dumbot::schedule;
-use dumbot::store::Store;
+use dumbot::store::{ModelRef, Store};
 use rune::{AppSpec, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, Waker, col, el, row, text};
 #[cfg(target_os = "ios")]
 mod ios;
@@ -70,6 +70,17 @@ struct App {
     server_error: Option<String>,
     status_inflight: bool,
     next_scan: f64,
+    /// Each bot's container state (`running`, `paused`, …).
+    states: HashMap<String, String>,
+    default_model: Option<ModelRef>,
+    /// The server's models: `provider/id`, name, provider name.
+    models: Vec<(String, String, String)>,
+    models_loading: bool,
+    next_models: f64,
+    /// The model picker, when open: for a bot (its slug) or the default model (`None`).
+    picker: Option<Option<String>>,
+    model_search: TextEdit,
+    sched: SchedForm,
     files: Vec<(String, String)>,
     file: Option<String>,
     /// The run shown; the bot's latest when unset.
@@ -86,6 +97,39 @@ struct App {
     toast: Option<(String, bool)>,
     toast_until: Option<f64>,
 }
+
+/// The add-a-wake-up form on a bot's Settings tab.
+struct SchedForm {
+    /// 0 once, 1 weekly, 2 repeating.
+    kind: usize,
+    /// Once: days from today.
+    day: usize,
+    /// Once and weekly: `HH:MM`.
+    time: TextEdit,
+    /// Weekly: Monday first.
+    days: [bool; 7],
+    /// Repeating: every `every` `unit`s.
+    every: TextEdit,
+    unit: usize,
+    note: TextEdit,
+}
+
+impl Default for SchedForm {
+    fn default() -> Self {
+        SchedForm {
+            kind: 0,
+            day: 1,
+            time: TextEdit::new("09:00"),
+            days: [false; 7],
+            every: TextEdit::new("6"),
+            unit: 1,
+            note: TextEdit::new(""),
+        }
+    }
+}
+
+const UNITS: [(&str, i64); 3] = [("minutes", 60), ("hours", 3600), ("days", 86400)];
+const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 fn init() -> App {
     let store = Store::load();
@@ -114,6 +158,14 @@ fn init() -> App {
         browser: None,
         server_error: None,
         status_inflight: false,
+        states: HashMap::new(),
+        default_model: None,
+        models: Vec::new(),
+        models_loading: false,
+        next_models: 0.0,
+        picker: None,
+        model_search: TextEdit::new(""),
+        sched: SchedForm::default(),
         next_scan: 0.0,
         files: Vec::new(),
         file: None,
@@ -217,6 +269,9 @@ impl App {
 
     /// Back one screen; false on the bot list (the system takes it).
     fn back(&mut self) -> bool {
+        if self.picker.take().is_some() {
+            return true;
+        }
         if self.confirm_delete {
             self.confirm_delete = false;
             return true;
@@ -320,6 +375,8 @@ impl App {
 
     fn disconnect(&mut self) {
         self.backend = None;
+        self.models.clear();
+        self.picker = None;
         self.store.remote = None;
         let _ = self.store.save();
         self.bots.clear();
@@ -517,6 +574,168 @@ impl App {
     }
 }
 
+impl App {
+    fn add_wakeup(&mut self) {
+        let Some(slug) = self.selected().map(str::to_string) else {
+            return;
+        };
+        let now = bots::now();
+        let f = &self.sched;
+        let time = f.time.text.trim().to_string();
+        let valid_time = schedule::local_at(0, &time, now).is_some();
+        let sched = match f.kind {
+            0 => match schedule::local_at(f.day as i64, &time, now) {
+                Some(t) if t > now => schedule::Schedule::At(t),
+                Some(_) => return self.notify("That time has already passed.", true),
+                None => return self.notify("Enter the time as HH:MM, like 09:30.", true),
+            },
+            1 => {
+                let days: Vec<u8> = (0..7u8).filter(|d| f.days[*d as usize]).collect();
+                if days.is_empty() {
+                    return self.notify("Pick at least one day.", true);
+                }
+                if !valid_time {
+                    return self.notify("Enter the time as HH:MM, like 09:30.", true);
+                }
+                schedule::Schedule::Weekly(vec![bots::Rule {
+                    days,
+                    time,
+                    note: None,
+                }])
+            }
+            _ => match f.every.text.trim().parse::<i64>() {
+                Ok(n) if n > 0 => schedule::Schedule::Every(n * UNITS[f.unit].1),
+                _ => return self.notify("Enter how often, as a whole number.", true),
+            },
+        };
+        let note = Some(f.note.text.trim().to_string()).filter(|n| !n.is_empty());
+        let req = Request::UpdateBot {
+            slug: slug.clone(),
+            change: Change::Schedule {
+                schedule: sched,
+                note,
+                now,
+            },
+        };
+        self.call(req, move |s: &mut App, bot: Bot, _| {
+            s.bots.insert(slug, bot);
+            s.sched.note = TextEdit::new("");
+            s.next_scan = 0.0;
+            s.notify("Wake-up added.", false);
+        });
+    }
+
+    /// Models from a running bot container (they share the server's opencode config). Tried
+    /// again a little later while none is up.
+    fn load_models(&mut self) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.models_loading = true;
+        self.bg(
+            move || backend.call::<Vec<(String, String, String)>>(Request::Models),
+            |s, res, tx| {
+                s.models_loading = false;
+                match res {
+                    Ok(list) => s.models = list,
+                    Err(_) => {
+                        s.next_models = tx.clock() + 15.0;
+                        tx.wake_after(Duration::from_secs(15));
+                    }
+                }
+            },
+        );
+    }
+
+    fn model_name(&self, m: Option<&ModelRef>, none: &str) -> String {
+        let Some(m) = m else {
+            return none.to_string();
+        };
+        let key = m.key();
+        self.models
+            .iter()
+            .find(|o| o.0 == key)
+            .map_or(key, |o| o.1.clone())
+    }
+
+    fn open_picker(&mut self, slug: Option<String>) {
+        self.picker = Some(slug);
+        self.model_search = TextEdit::new("");
+        if self.models.is_empty() {
+            self.next_models = 0.0;
+        }
+    }
+
+    /// `""` is the default (for a bot) or opencode's default (for the default model).
+    fn choose_model(&mut self, key: &str) {
+        let Some(target) = self.picker.take() else {
+            return;
+        };
+        let model = ModelRef::parse(key);
+        match target {
+            Some(slug) => {
+                let req = Request::UpdateBot {
+                    slug: slug.clone(),
+                    change: Change::Model(model),
+                };
+                self.call(req, move |s: &mut App, bot: Bot, _| {
+                    let effective = bot.model.clone().or_else(|| s.default_model.clone());
+                    let session = bot.last_session().map(str::to_string);
+                    s.bots.insert(slug.clone(), bot);
+                    if let (Some(id), Some(m)) = (session, effective) {
+                        s.switch_model(vec![(slug, id)], m);
+                    }
+                });
+            }
+            None => {
+                self.default_model = model.clone();
+                self.call(Request::SetDefaultModel { model }, |s: &mut App, (), _| {
+                    // Bots on the default model switch their latest run too.
+                    let Some(m) = s.default_model.clone() else {
+                        return;
+                    };
+                    let sessions = s
+                        .bots
+                        .iter()
+                        .filter(|(_, b)| b.model.is_none())
+                        .filter_map(|(slug, b)| Some((slug.clone(), b.last_session()?.to_string())))
+                        .collect();
+                    s.switch_model(sessions, m);
+                });
+            }
+        }
+    }
+
+    /// Switches sessions to `m`, so their next turn already uses it. Only bots whose
+    /// container is up: another's next run starts on the bot's model anyway.
+    fn switch_model(&mut self, sessions: Vec<(String, String)>, m: ModelRef) {
+        let sessions: Vec<_> = sessions
+            .into_iter()
+            .filter(|(slug, _)| self.states.get(slug).is_some_and(|st| st == "running"))
+            .collect();
+        let Some(backend) = self.backend.clone().filter(|_| !sessions.is_empty()) else {
+            return;
+        };
+        self.bg(
+            move || {
+                sessions.into_iter().try_for_each(|(slug, session)| {
+                    backend.call::<()>(Request::Session {
+                        slug,
+                        session,
+                        action: SessionAction::SetModel { model: m.clone() },
+                    })
+                })
+            },
+            |s, res, _| {
+                s.next_chat_poll = 0.0;
+                if let Err(e) = res {
+                    s.notify(format!("Couldn't switch the run's model: {e:#}"), true);
+                }
+            },
+        );
+    }
+}
+
 /// What the server lists this app as.
 fn device_name() -> &'static str {
     if cfg!(target_os = "ios") {
@@ -546,6 +765,14 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(500));
     }
     if live
+        && s.backend.is_some()
+        && s.models.is_empty()
+        && !s.models_loading
+        && now >= s.next_models
+    {
+        s.load_models();
+    }
+    if live
         && now >= s.next_scan
         && !s.status_inflight
         && let Some(backend) = s.backend.clone()
@@ -569,6 +796,8 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                             s.starting.entry(slug).or_insert(step);
                         }
                         s.browser = st.browser;
+                        s.states = st.states;
+                        s.default_model = st.default_model;
                         if let Some(slug) = s.selected()
                             && !s.bots.contains_key(slug)
                         {
@@ -648,6 +877,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let bottom = bottom.max(cx.keyboard_inset());
     let body = match (&s.backend, &s.screen) {
         (None, _) => connect_screen(s, &k),
+        (Some(_), _) if s.picker.is_some() => model_screen(s, &k),
         (Some(_), Screen::Bots) => bots_screen(s, &k),
         (Some(_), Screen::NewBot) => new_bot_screen(s, &k),
         (Some(_), Screen::Bot(slug)) => match s.bots.get(slug) {
@@ -885,6 +1115,12 @@ fn bots_screen(s: &App, k: &Kit) -> El {
                 .key(format!("bot/{slug}")),
         );
     }
+    list = list.child(setting_row(
+        k,
+        "Default model",
+        s.model_name(s.default_model.as_ref(), "opencode default"),
+        |s: &mut App| s.open_picker(None),
+    ));
     let server = s
         .store
         .remote
@@ -962,7 +1198,7 @@ fn bot_screen(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
     let delete = small("Delete", ButtonVariant::GhostFaint)
         .on_press(|s: &mut App| s.confirm_delete = true)
         .build(k);
-    let tabs = SegmentedControl::new(&["Run", "Files", "Schedule"], Some(s.tab as usize))
+    let tabs = SegmentedControl::new(&["Run", "Files", "Settings"], Some(s.tab as usize))
         .width(None)
         .on_pick(|s: &mut App, i, _: &mut Tx| {
             s.tab = [Tab::Run, Tab::Files, Tab::Schedule][i];
@@ -1010,7 +1246,7 @@ fn bot_screen(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
     match s.tab {
         Tab::Run => screen.child(run_tab(s, k, slug, bot)),
         Tab::Files => screen.child(files_tab(s, k)),
-        Tab::Schedule => screen.child(schedule_tab(k, bot)),
+        Tab::Schedule => screen.child(schedule_tab(s, k, slug, bot)),
     }
 }
 
@@ -1206,9 +1442,25 @@ fn files_tab(s: &App, k: &Kit) -> El {
     scroller(body)
 }
 
-fn schedule_tab(k: &Kit, bot: &Bot) -> El {
+fn schedule_tab(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
     let now = bots::now();
-    let mut list = col().w_full().padding(12.0).gap(8.0);
+    let default = format!(
+        "Default ({})",
+        s.model_name(s.default_model.as_ref(), "opencode default")
+    );
+    let slug = slug.to_string();
+    let mut list = col().w_full().padding(12.0).gap(8.0).child(setting_row(
+        k,
+        "Model",
+        s.model_name(bot.model.as_ref(), &default),
+        move |s: &mut App| s.open_picker(Some(slug.clone())),
+    ));
+    list = list.child(
+        text("Schedule")
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .key("sched-title"),
+    );
     list = list.child(muted(k, schedule::describe(bot, now)));
     let items = schedule::items(bot);
     if items.is_empty() {
@@ -1247,6 +1499,7 @@ fn schedule_tab(k: &Kit, bot: &Bot) -> El {
                 .key(format!("wake/{i}")),
         );
     }
+    list = list.child(wakeup_form(s, k));
     scroller(list)
 }
 
@@ -1436,6 +1689,18 @@ fn demo(s: &mut App) {
         .insert("fantasy-football".into(), bot("Fantasy football"));
     s.starting
         .insert("fantasy-football".into(), "Building the bot image".into());
+    s.models = vec![
+        (
+            "anthropic/claude-sonnet-4-5".into(),
+            "Claude Sonnet 4.5".into(),
+            "Anthropic".into(),
+        ),
+        ("openai/gpt-5".into(), "GPT-5".into(), "OpenAI".into()),
+    ];
+    s.default_model = ModelRef::parse("openai/gpt-5");
+    if let Some(b) = s.bots.get_mut("inbox-triager") {
+        b.model = ModelRef::parse("anthropic/claude-sonnet-4-5");
+    }
 }
 
 fn spec() -> AppSpec<App> {
@@ -1450,6 +1715,23 @@ fn spec() -> AppSpec<App> {
             ("new-bot", |s: &mut App| {
                 demo(s);
                 s.screen = Screen::NewBot;
+            }),
+            ("settings", |s: &mut App| {
+                demo(s);
+                s.screen = Screen::Bot("inbox-triager".into());
+                s.tab = Tab::Schedule;
+            }),
+            ("weekly", |s: &mut App| {
+                demo(s);
+                s.screen = Screen::Bot("inbox-triager".into());
+                s.tab = Tab::Schedule;
+                s.sched.kind = 1;
+                s.sched.days = [true, true, true, true, true, false, false];
+            }),
+            ("models", |s: &mut App| {
+                demo(s);
+                s.screen = Screen::Bot("inbox-triager".into());
+                s.picker = Some(Some("inbox-triager".into()));
             }),
             ("bot", |s: &mut App| {
                 demo(s);
@@ -1473,3 +1755,263 @@ pub fn start() {
 }
 
 rune::android_main!(start);
+
+/// A tappable row: a label, its value and a chevron.
+fn setting_row(k: &Kit, label: &str, value: String, press: impl Fn(&mut App) + 'static) -> El {
+    row()
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
+        .items_center()
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .role("button")
+        .label(format!("{label}: {value}"))
+        .focusable(true)
+        .on_press(press)
+        .child(
+            text(label.to_string())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base),
+        )
+        .child(row().grow(1.0))
+        .child(
+            text(value)
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .truncate()
+                .min_w(0.0)
+                .shrink(),
+        )
+        .child(text("›").font(k.ty.ui).color(k.c.text_faint))
+        .key(format!("setting/{label}"))
+}
+
+/// Picks a bot's model or the default model, from the server's models, with a search.
+fn model_screen(s: &App, k: &Kit) -> El {
+    let Some(target) = &s.picker else {
+        return el();
+    };
+    let (title, none, current) = match target {
+        Some(slug) => (
+            "Bot model",
+            "Default model",
+            s.bots.get(slug).and_then(|b| b.model.as_ref()),
+        ),
+        None => (
+            "Default model",
+            "opencode default",
+            s.default_model.as_ref(),
+        ),
+    };
+    let current = current.map(ModelRef::key).unwrap_or_default();
+    let q = s.model_search.text.trim().to_lowercase();
+    let mut list = col().w_full().padding(12.0).gap(4.0);
+    let option = |key: &str, name: &str, detail: &str| {
+        let key2 = key.to_string();
+        let on = key == current;
+        let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(
+            text(name.to_string())
+                .font(if on { k.ty.ui_medium } else { k.ty.ui })
+                .color(k.c.text_base)
+                .truncate(),
+        );
+        if !detail.is_empty() {
+            info = info.child(
+                text(detail.to_string())
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .truncate(),
+            );
+        }
+        let mut r = row()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
+            .items_center()
+            .radius(8.0)
+            .role("button")
+            .label(name.to_string())
+            .focusable(true)
+            .on_press(move |s: &mut App| s.choose_model(&key2))
+            .child(info);
+        if on {
+            r = r
+                .fill(k.c.layer_01)
+                .child(text("✓").font(k.ty.ui_medium).color(k.c.text_base));
+        }
+        r.key(format!("model/{key}"))
+    };
+    if q.is_empty() {
+        list = list.child(option("", none, ""));
+    }
+    let mut shown = 0;
+    for (key, name, provider) in &s.models {
+        if !q.is_empty()
+            && ![key, name, provider]
+                .iter()
+                .any(|t| t.to_lowercase().contains(&q))
+        {
+            continue;
+        }
+        shown += 1;
+        list = list.child(option(key, name, provider));
+    }
+    if s.models.is_empty() {
+        list = list.child(
+            row()
+                .gap(8.0)
+                .padding(12.0)
+                .items_center()
+                .child(Spinner::new().build(k))
+                .child(muted(
+                    k,
+                    "Loading models… (a bot's container has to be running)",
+                )),
+        );
+    } else if shown == 0 {
+        list = list.child(muted(k, "No models match."));
+    }
+    let cancel = small("Cancel", ButtonVariant::Ghost)
+        .on_press(|s: &mut App| s.picker = None)
+        .build(k);
+    col()
+        .w_full()
+        .h_full()
+        .child(header(k, title, false, vec![cancel]))
+        .child(
+            row().w_full().px(12.0).pt(8.0).child(
+                TextInput::new(&s.model_search)
+                    .placeholder("Search models")
+                    .width(None)
+                    .on_edit(|s: &mut App| &mut s.model_search)
+                    .build(k),
+            ),
+        )
+        .child(scroller(list))
+}
+
+fn wakeup_form(s: &App, k: &Kit) -> El {
+    let now = bots::now();
+    let f = &s.sched;
+    let choice = |label: String, on: bool, press: Box<dyn Fn(&mut App)>| {
+        small(
+            &label,
+            if on {
+                ButtonVariant::Contrast
+            } else {
+                ButtonVariant::Outline
+            },
+        )
+        .on_press(move |s: &mut App| press(s))
+        .build(k)
+    };
+    let label = |t: &str| {
+        text(t.to_string())
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted)
+    };
+    let time = TextInput::new(&f.time)
+        .placeholder("HH:MM")
+        .width(Some(100.0))
+        .on_edit(|s: &mut App| &mut s.sched.time)
+        .build(k);
+    let mut form = col()
+        .w_full()
+        .mt(8.0)
+        .padding(12.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .child(
+            text("Add a wake-up")
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base),
+        )
+        .child(
+            SegmentedControl::new(&["Once", "Weekly", "Repeating"], Some(f.kind))
+                .width(None)
+                .on_pick(|s: &mut App, i, _: &mut Tx| s.sched.kind = i)
+                .build(k),
+        );
+    match f.kind {
+        0 => {
+            let mut days = row().w_full().gap(6.0).flex_wrap();
+            for d in 0..7 {
+                days = days.child(choice(
+                    schedule::day_label(d as i64, now),
+                    f.day == d,
+                    Box::new(move |s| s.sched.day = d),
+                ));
+            }
+            form = form
+                .child(label("Day"))
+                .child(days)
+                .child(label("Time"))
+                .child(time);
+        }
+        1 => {
+            let mut days = row().w_full().gap(6.0).flex_wrap();
+            for (d, name) in DAY_NAMES.iter().enumerate() {
+                days = days.child(choice(
+                    name.to_string(),
+                    f.days[d],
+                    Box::new(move |s| s.sched.days[d] ^= true),
+                ));
+            }
+            let preset = |l: &'static str, d: [bool; 7]| {
+                small(l, ButtonVariant::Ghost)
+                    .on_press(move |s: &mut App| s.sched.days = d)
+                    .build(k)
+            };
+            form = form
+                .child(label("Days"))
+                .child(days)
+                .child(
+                    row()
+                        .gap(4.0)
+                        .flex_wrap()
+                        .child(preset(
+                            "Weekdays",
+                            [true, true, true, true, true, false, false],
+                        ))
+                        .child(preset(
+                            "Weekends",
+                            [false, false, false, false, false, true, true],
+                        ))
+                        .child(preset("Every day", [true; 7])),
+                )
+                .child(label("Time"))
+                .child(time);
+        }
+        _ => {
+            let n = TextInput::new(&f.every)
+                .width(Some(80.0))
+                .on_edit(|s: &mut App| &mut s.sched.every)
+                .build(k);
+            let unit = SegmentedControl::new(&UNITS.map(|u| u.0), Some(f.unit))
+                .width(None)
+                .on_pick(|s: &mut App, i, _: &mut Tx| s.sched.unit = i)
+                .build(k);
+            form = form.child(label("Every")).child(n).child(unit);
+        }
+    }
+    form.child(label("Note"))
+        .child(
+            TextInput::new(&f.note)
+                .placeholder("Optional: what this run should do")
+                .width(None)
+                .on_edit(|s: &mut App| &mut s.sched.note)
+                .on_submit(|s: &mut App, _| s.add_wakeup())
+                .build(k),
+        )
+        .child(
+            Button::new("Add wake-up")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut App| s.add_wakeup())
+                .build(k),
+        )
+        .key("wake-form")
+}
