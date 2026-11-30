@@ -140,6 +140,9 @@ pub struct Status {
     /// The server browser, on a server.
     #[serde(default)]
     pub browser: Option<crate::browser::Info>,
+    /// The UTC offset (seconds) of the clock bots' weekly rules run on.
+    #[serde(default)]
+    pub utc_offset: Option<i32>,
 }
 
 pub type Step<'a> = &'a (dyn Fn(&str) + Sync);
@@ -300,6 +303,7 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
                 default_model: Store::load().model,
                 browser: (crate::context::current().is_some() && crate::browser::supported())
                     .then(crate::browser::info),
+                utc_offset: Some(schedule::local_offset()),
             })
         }
         Request::Files { slug } => to(bots::files(&slug)),

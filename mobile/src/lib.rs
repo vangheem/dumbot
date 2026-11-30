@@ -28,6 +28,9 @@ type Job = Box<dyn FnOnce(&mut App, &mut Tx) + Send>;
 /// How often the server's bots are re-read.
 const SCAN_SECS: f64 = 5.0;
 
+/// How long the app waits on a run's transcript before saying so and asking again.
+const CHAT_TIMEOUT: f64 = 45.0;
+
 #[derive(Clone, PartialEq)]
 enum Screen {
     Bots,
@@ -87,7 +90,11 @@ struct App {
     run: Option<String>,
     chats: HashMap<String, Snapshot>,
     chat_error: Option<String>,
-    chat_inflight: bool,
+    /// The snapshot request in flight: its number and when it was sent. One older than
+    /// `CHAT_TIMEOUT`, or for a bot no longer shown, is given up on.
+    chat_inflight: Option<(u64, f64)>,
+    chat_seq: u64,
+    files_error: Option<String>,
     next_chat_poll: f64,
     composer: TextEdit,
     busy: bool,
@@ -172,7 +179,9 @@ fn init() -> App {
         run: None,
         chats: HashMap::new(),
         chat_error: None,
-        chat_inflight: false,
+        chat_inflight: None,
+        chat_seq: 0,
+        files_error: None,
         next_chat_poll: 0.0,
         composer: TextEdit::new(""),
         busy: false,
@@ -193,8 +202,13 @@ impl App {
     ) {
         let (sender, waker) = (self.jobs.0.clone(), self.waker.clone());
         std::thread::spawn(move || {
-            let out = work();
-            let _ = sender.send(Box::new(move |s: &mut App, tx: &mut Tx| done(s, out, tx)));
+            let job: Job = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                Ok(out) => Box::new(move |s: &mut App, tx: &mut Tx| done(s, out, tx)),
+                Err(_) => Box::new(|s: &mut App, _: &mut Tx| {
+                    s.notify("Something went wrong talking to the server.", true)
+                }),
+            };
+            let _ = sender.send(job);
             if let Some(w) = waker {
                 w();
             }
@@ -261,6 +275,8 @@ impl App {
         self.file = None;
         self.files.clear();
         self.chat_error = None;
+        self.chat_inflight = None;
+        self.files_error = None;
         self.composer = TextEdit::new("");
         self.confirm_delete = false;
         self.next_chat_poll = 0.0;
@@ -297,8 +313,17 @@ impl App {
                 (slug, files)
             },
             |s, (slug, res), _| {
-                if let Ok(files) = res
-                    && s.selected() == Some(slug.as_str())
+                if s.selected() != Some(slug.as_str()) {
+                    return;
+                }
+                let files = match res {
+                    Ok(files) => files,
+                    Err(e) => {
+                        s.files_error = Some(format!("{e:#}"));
+                        return;
+                    }
+                };
+                s.files_error = None;
                 {
                     if s.file
                         .as_ref()
@@ -798,6 +823,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                         s.browser = st.browser;
                         s.states = st.states;
                         s.default_model = st.default_model;
+                        schedule::set_rule_offset(st.utc_offset);
                         if let Some(slug) = s.selected()
                             && !s.bots.contains_key(slug)
                         {
@@ -831,15 +857,29 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             s.session_id(),
             s.backend.clone(),
         )
-        && !s.chat_inflight
+        && s.chat_inflight
+            .is_none_or(|(_, at)| now - at > CHAT_TIMEOUT)
         && now >= s.next_chat_poll
     {
-        s.chat_inflight = true;
+        if s.chat_inflight.is_some() && !s.chats.contains_key(&id) {
+            s.chat_error = Some("The server is taking too long to answer; still trying.".into());
+        }
+        s.chat_seq += 1;
+        let seq = s.chat_seq;
+        s.chat_inflight = Some((seq, now));
+        tx.wake_after(Duration::from_secs_f64(CHAT_TIMEOUT + 1.0));
         let id2 = id.clone();
         s.bg(
             move || backend.call::<Snapshot>(Request::Snapshot { slug, session: id2 }),
             move |s, res, tx| {
-                s.chat_inflight = false;
+                if s.chat_inflight.is_none_or(|(n, _)| n != seq) {
+                    // Given up on, or for a bot no longer shown; its result still counts.
+                    if let Ok(snap) = res {
+                        s.chats.insert(id, snap);
+                    }
+                    return;
+                }
+                s.chat_inflight = None;
                 let running = match res {
                     Ok(snap) => {
                         s.chat_error = None;
@@ -1436,7 +1476,12 @@ fn files_tab(s: &App, k: &Kit) -> El {
         Some((_, content)) => {
             body = body.child(Markdown::new(content.clone()).selectable(true).build(k))
         }
-        None if s.files.is_empty() => body = body.child(Spinner::new().build(k)),
+        None if s.files.is_empty() => {
+            body = body.child(match &s.files_error {
+                Some(e) => error_text(k, format!("Can't read the bot's files: {e}")),
+                None => Spinner::new().build(k),
+            })
+        }
         None => {}
     }
     scroller(body)

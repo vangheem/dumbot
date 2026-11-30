@@ -210,12 +210,27 @@ impl Sock {
     }
 }
 
+/// Connects to the first of `addr`'s addresses that answers (a phone's network may resolve
+/// an IPv6 address it can't reach), with timeouts set so a stalled TLS or WebSocket
+/// handshake fails instead of hanging; callers set their own once it's up.
 fn tcp(addr: &str) -> Result<TcpStream> {
-    let a = addr
+    let addrs: Vec<_> = addr
         .to_socket_addrs()
         .with_context(|| format!("resolve {addr}"))?
-        .next()
-        .ok_or_else(|| anyhow!("{addr} has no address"))?;
-    TcpStream::connect_timeout(&a, Duration::from_secs(10))
-        .with_context(|| format!("connect to the dumBot server at {addr}"))
+        .collect();
+    let mut last = None;
+    for a in &addrs {
+        match TcpStream::connect_timeout(a, Duration::from_secs(10)) {
+            Ok(tcp) => {
+                tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
+                tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
+                return Ok(tcp);
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    match last {
+        Some(e) => Err(e).with_context(|| format!("connect to the dumBot server at {addr}")),
+        None => Err(anyhow!("{addr} has no address")),
+    }
 }

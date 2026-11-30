@@ -1221,6 +1221,7 @@ impl App {
 
     fn disconnect(&mut self) {
         self.connect = None;
+        schedule::set_rule_offset(None);
         self.store.remote = None;
         self.save();
         self.switch_backend(Backend::Local);
@@ -1456,6 +1457,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                         s.apply_bots(st.bots);
                         s.server_starting = st.starting;
                         s.default_model = st.default_model;
+                        schedule::set_rule_offset(st.utc_offset);
                         s.set_server_browser(st.browser);
                         if s.selected.is_none()
                             && let Some(slug) = s.bots.keys().next().cloned()

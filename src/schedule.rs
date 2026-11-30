@@ -186,17 +186,38 @@ pub fn next(bot: &Bot, now: i64) -> Option<i64> {
         .min()
 }
 
+/// The UTC offset, in seconds, of the machine whose clock weekly rules run on, when that's a
+/// server rather than this machine (`set_rule_offset`).
+static RULE_OFFSET: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+
+/// Weekly rules run on the server's clock: the app shows their times in its timezone.
+pub fn set_rule_offset(secs: Option<i32>) {
+    *RULE_OFFSET.lock().unwrap_or_else(|e| e.into_inner()) = secs;
+}
+
+/// This machine's UTC offset now, in seconds.
+pub fn local_offset() -> i32 {
+    Local::now().offset().local_minus_utc()
+}
+
 /// A rule's first time after `after`.
 fn rule_next(r: &Rule, after: i64) -> Option<i64> {
+    match *RULE_OFFSET.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(secs) => rule_next_in(r, after, &chrono::FixedOffset::east_opt(secs)?),
+        None => rule_next_in(r, after, &Local),
+    }
+}
+
+fn rule_next_in<Tz: TimeZone>(r: &Rule, after: i64, tz: &Tz) -> Option<i64> {
     let time = NaiveTime::parse_from_str(&r.time, "%H:%M").ok()?;
-    let start = Local.timestamp_opt(after, 0).single()?.date_naive();
+    let start = tz.timestamp_opt(after, 0).single()?.date_naive();
     (0..=7)
         .map(|d| start + Duration::days(d))
         .filter(|day| {
             r.days
                 .contains(&(day.weekday().num_days_from_monday() as u8))
         })
-        .filter_map(|day| Local.from_local_datetime(&day.and_time(time)).earliest())
+        .filter_map(|day| tz.from_local_datetime(&day.and_time(time)).earliest())
         .map(|t| t.timestamp())
         .find(|t| *t > after)
 }
