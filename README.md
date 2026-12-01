@@ -299,7 +299,6 @@ dumbot wake <bot> on wed,thu at 19:00        # weekly rules add up: mon..sun, we
 dumbot wake <bot> on sat,sun at 10:00,18:00  #   weekends, daily; several times per rule
 dumbot wake <bot> off                        # clears everything
 dumbot list                                  # every wake-up and its note
-dumbot list
 dumbot run <bot> [message]                   # start a run now, from a script or cron
 ```
 
@@ -316,9 +315,10 @@ Every run happens in the bot's own Docker container (`dumbot-<slug>`), running
 `opencode serve`. Docker is required.
 
 - **Image**: `dumbot-runner:<hash>`, built on your computer the first time a bot runs, so it
-  matches your architecture. It has opencode (your host's version), git, gh, browse and
-  common tools, plus a Linux `dumbot` command line: downloaded from the release matching the
-  app's version, or built from the checkout for development builds. The hash covers the
+  matches your architecture. It has opencode (your host's version), git, gh, browse, a full
+  dev toolchain (C/C++, Rust, Python, Node.js) and everyday tools, plus a Linux `dumbot`
+  command line: downloaded from the release matching the app's version, or built from the
+  checkout for development builds. The hash covers the
   Dockerfile (`src/docker/Dockerfile`), dumBot's version (and source, in development), and
   the host's opencode and browse versions, so a change to any of them builds a new image.
 - **Mounts**, at the same paths as on the host: the bot's folder, your opencode config
@@ -355,6 +355,7 @@ cargo run -- --snap out.png --scene demo --size 1440x900 --theme dark
 - `src/bots.rs`: bot folders, `bot.json`, the `dumbot` agent and starting runs.
 - `src/schedule.rs`: parsing and describing wake-up times.
 - `src/cli.rs`: `dumbot wake`, `run` and `list`.
+- `src/env.rs`: bots' environment variables and the `dumbot shell` wrapper.
 - `src/container.rs`: the image, bots' containers, pausing, and `dumbot doctor`.
 - `src/opencode.rs`: client for opencode's HTTP API (in each bot's container).
 - `src/api.rs`: every request the app makes, handled in-process or by a server.
