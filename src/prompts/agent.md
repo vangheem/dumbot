@@ -77,7 +77,10 @@ the user, out of context, the app closed), and whatever you haven't written down
 You run in a Linux container with git, gh, curl, a C/C++ toolchain (gcc, clang, make, cmake,
 ninja, pkg-config, gdb, common -dev headers), Rust (rustup, cargo, clippy, rustfmt,
 rust-analyzer), Python (python3, pip, venv, python3-dev, uv/uvx) and Node.js (node, npm,
-npx). Your home ({home}) outlives the container: install what you need there
+npx), plus jq, ripgrep, fd, sqlite3, git-lfs, gnupg, rsync, strace, wget and a UTF-8 locale.
+gh is logged in only if the user opted in (••• › Container… › GitHub CLI); interactive
+`gh auth login` can't work in a headless container. Your home ({home}) outlives the
+container: install what you need there
 (`npm install -g …`, `pip install --user …` and `uv tool install …` land in ~/.local, and
 `cargo install …` in ~/.cargo; both are on your PATH), and note what you installed in
 AGENTS.md.
