@@ -7,7 +7,9 @@ the tool bots run inside their containers. `README.md` covers what it does for u
 ## Layout
 
 - `src/`: the `dumbot` crate.
-  - `app.rs`: the desktop app (Rune UI). `view.rs`: the server browser's viewer in the app.
+  - `app/`: the desktop app (Rune UI). `mod.rs` holds the state, scheduler loop and
+    layout; `agent.rs` the right-hand run panel. `view.rs`: the server browser's viewer
+    in the app.
   - `api.rs`: every operation on bots as a `Request`; `handle` runs it on the machine the
     bots live on, whether that's this computer or a server.
   - `remote.rs` (pairing, mutual TLS by fingerprint), `transport.rs` (TCP or WebSocket),
@@ -55,7 +57,7 @@ reading the code cold. User-facing strings are plain, friendly sentences.
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests on Linux only. Code behind
 `cfg(target_os = "macos")` / `cfg!(target_os = "macos")` (launchd, the app bundle, Docker
-Desktop handling, in `src/appbundle.rs`, `src/server.rs`, `src/app.rs`, `src/container.rs`) is
+Desktop handling, in `src/appbundle.rs`, `src/server.rs`, `src/app/`, `src/container.rs`) is
 not checked there. When you change macOS code, check it locally on a Mac:
 
     cargo clippy --all-targets -- -D warnings
