@@ -9,6 +9,8 @@
 #   --cli             install the command line only (no app; what servers need)
 #   --version vX.Y.Z  a release other than the latest
 #   --dir DIR         where to put `dumbot` (default ~/.local/bin, or $DUMBOT_INSTALL_DIR)
+#
+# Also links `dumbot` into /usr/local/bin (sudo only if needed), so every shell finds it.
 set -eu
 
 REPO=vangheem/dumbot

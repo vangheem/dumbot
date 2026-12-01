@@ -23,7 +23,8 @@ curl -fsSL https://raw.githubusercontent.com/vangheem/dumbot/main/install.sh | s
 ```
 
 It downloads the latest release for your machine, checks its SHA-256 and installs `dumbot` to
-`~/.local/bin`. Options (after `sh -s --`): `--server` installs it as a server (below),
+`~/.local/bin`, and links it into `/usr/local/bin` too (sudo only if that needs it), so every
+shell finds it. Options (after `sh -s --`): `--server` installs it as a server (below),
 `--cli` the command line only, `--version v0.3.0` a given release, `--dir DIR` somewhere
 else. On macOS, Homebrew works too:
 
