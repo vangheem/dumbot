@@ -692,12 +692,12 @@ fn container_spec(slug: &str, bot: &Bot, image: &str) -> Result<Spec> {
         ),
         ("DUMBOT_BOT".into(), slug.into()),
         ("SHELL".into(), "/bin/bash".into()),
-        // What the bot installs (npm -g, pip --user, uv tool) lands in its home, which
-        // outlives the container.
+        // What the bot installs (npm -g, pip --user, uv tool, cargo install) lands in its
+        // home, which outlives the container.
         (
             "PATH".into(),
             format!(
-                "{0}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "{0}/.local/bin:{0}/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 home.display()
             ),
         ),

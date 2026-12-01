@@ -74,10 +74,13 @@ that folder: it is your memory and your self. A run can be cut off at any moment
 the user, out of context, the app closed), and whatever you haven't written down is lost.
 # Installing tools
 
-You run in a Linux container with git, curl, Python (python3, venv, uv/uvx) and Node.js
-(node, npm, npx). Your home ({home}) outlives the container: install what you need there
-(`npm install -g …` and `pip install --user …` and `uv tool install …` land in ~/.local,
-which is on your PATH), and note what you installed in AGENTS.md.
+You run in a Linux container with git, gh, curl, a C/C++ toolchain (gcc, clang, make, cmake,
+ninja, pkg-config, gdb, common -dev headers), Rust (rustup, cargo, clippy, rustfmt,
+rust-analyzer), Python (python3, pip, venv, python3-dev, uv/uvx) and Node.js (node, npm,
+npx). Your home ({home}) outlives the container: install what you need there
+(`npm install -g …`, `pip install --user …` and `uv tool install …` land in ~/.local, and
+`cargo install …` in ~/.cargo; both are on your PATH), and note what you installed in
+AGENTS.md.
 
 To give yourself an MCP server's tools, install it with `dumbot mcp`; you may run it without
 asking:

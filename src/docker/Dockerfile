@@ -35,6 +35,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         socat tzdata unzip xz-utils zsh \
     && rm -rf /var/lib/apt/lists/*
 
+# Development tools: compilers, build systems, common headers, and everyday utilities.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential pkg-config cmake ninja-build autoconf automake libtool clang lld gdb \
+        libssl-dev zlib1g-dev libffi-dev libsqlite3-dev libbz2-dev libreadline-dev liblzma-dev \
+        protobuf-compiler python3-dev python3-pip \
+        git-lfs gnupg patch diffutils file tree fd-find rsync wget zip bzip2 \
+        sqlite3 vim-tiny nano procps psmisc htop lsof strace iproute2 dnsutils netcat-openbsd \
+        locales man-db \
+    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+    && sed -i 's/# en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen \
+    && rm -rf /var/lib/apt/lists/*
+ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+
+# Rust: the toolchain is shared and writable (bots can add targets and components);
+# CARGO_HOME stays unset so `cargo install` and the registry land in the bot's home.
+ENV RUSTUP_HOME=/usr/local/rustup
+RUN curl -fsSL https://sh.rustup.rs \
+        | CARGO_HOME=/usr/local/cargo sh -s -- -y --no-modify-path --profile minimal \
+            --component rustfmt,clippy,rust-src,rust-analyzer \
+    && chmod -R a+rwX /usr/local/rustup \
+    && ln -s /usr/local/cargo/bin/* /usr/local/bin/ \
+    && rustc --version && cargo --version
+
 # Optional tools; each bot opts in to the ones it gets configured.
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
         -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
