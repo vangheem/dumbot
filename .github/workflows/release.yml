@@ -1,6 +1,8 @@
 name: Release
 
-# Every push to main refreshes the rolling `latest` prerelease; a `v*` tag publishes a release.
+# A `v*` tag publishes a release with every app. A push to main refreshes only the rolling
+# `latest` prerelease's Linux and Android builds: Apple's hosted runners are scarce, and
+# nothing installs the prerelease's macOS and iOS apps by hand often enough to bid for them.
 on:
   push:
     branches: [main]
@@ -20,6 +22,7 @@ env:
 jobs:
   macos:
     name: macOS (universal)
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -136,6 +139,7 @@ jobs:
 
   ios:
     name: iOS
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7

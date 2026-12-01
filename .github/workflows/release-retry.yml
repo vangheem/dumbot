@@ -1,0 +1,43 @@
+name: Release retry
+
+# GitHub sometimes can't provide a hosted runner when a release is cut — "The job was not
+# acquired by Runner of type hosted even after multiple attempts" — and the tag build fails
+# without a release, burning the version (v0.6.3 and v0.6.4 both went that way). Every half
+# hour, a failed release build gets one more try: only a tag run, only once, only from the
+# last day, and only a version nothing newer has already superseded.
+on:
+  schedule:
+    - cron: "13,43 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    name: Re-run failed release builds
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Re-run the failed jobs of releases GitHub couldn't find a runner for
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          latest=$(gh api releases --jq '[.[] | .tag_name | ltrimstr("v") | split(".") | map(tonumber)] | max | join(".")')
+          echo "Newest published release: v$latest"
+          ids=$(gh api "actions/runs?per_page=100" --arg latest "$latest" --jq '
+            .workflow_runs[]
+            | select(.name == "Release" and .conclusion == "failure")
+            | select((.head_branch // "") | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+            | select(.run_attempt <= 1)
+            | select((now - (.created_at | fromdateiso8601)) < 86400)
+            | select((.head_branch | ltrimstr("v") | split(".") | map(tonumber)) >= ($latest | split(".") | map(tonumber)))
+            | .id')
+          if [ -z "$ids" ]; then
+            echo "No failed release builds to retry."
+            exit 0
+          fi
+          for id in $ids; do
+            echo "Re-running the failed jobs of run $id"
+            gh run rerun "$id" --failed || true
+          done
