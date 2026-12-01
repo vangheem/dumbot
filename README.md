@@ -158,14 +158,27 @@ The apps aren't in the App Store or Google Play yet; install them by hand from t
 
 **Android** (8.0 or newer):
 
+The easiest way, with automatic updates, is [Obtainium](https://obtainium.imranr.dev), which
+installs and updates apps straight from GitHub releases. Install Obtainium, then on the phone
+tap [Add dumBot to Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/vangheem/dumbot)
+(or in Obtainium tap **Add App** and paste `https://github.com/vangheem/dumbot`). It follows
+tagged releases and skips the rolling `latest` prerelease.
+
+Releases are signed with dumBot's release key. To check an APK, `apksigner verify --print-certs
+dumbot-android.apk` should show the SHA-256 certificate digest
+`6ce1a254568449a414316d96cfa58751177f78c474726aefd56e3c2e0eae9cd8`.
+
+To install by hand instead:
+
 1. On the phone, open the release page and download `dumbot-android.apk`.
 2. Open it. Android asks to allow installing apps from your browser (or Files app): allow it,
    go back and tap **Install**. Play Protect may warn about an unknown developer; choose
    **Install anyway**.
 
 Or from a computer with `adb` and USB debugging on: `adb install -r dumbot-android.apk`.
-Releases signed with a different key than the one installed (debug-signed builds) won't
-install over it: uninstall dumBot first (pairing is redone on the next connect).
+Builds signed with a different key than the one installed (debug-signed builds, or releases
+up to v0.6.6) won't install over it: uninstall dumBot first (pairing is redone on the next
+connect).
 
 **iOS** (16 or newer): `dumbot-ios.ipa` is unsigned, so iOS won't install it as it is. Either:
 
@@ -376,7 +389,8 @@ binaries and the phone apps, publishes the GitHub release, and updates the formu
 refreshes a rolling `latest` prerelease. It needs the `RELEASE_DEPLOY_KEY` and
 `HOMEBREW_TAP_DEPLOY_KEY` secrets, as gitsnack does. With `ANDROID_KEYSTORE_B64` (a base64
 keystore), `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS` the APK is signed with that key
-instead of a debug one, so updates install over it.
+instead of a debug one, so updates install over it; tagged releases fail without them. Never
+change the key: Android and Obtainium refuse updates signed with another one.
 
 ## License
 
