@@ -1,7 +1,7 @@
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
-.PHONY: run build install test check lint fmt clean android ios ios-sim
+.PHONY: run build install test check lint fmt fmt-check clean android ios ios-sim
 
 run:
 	cargo run
@@ -21,9 +21,13 @@ check:
 
 lint:
 	cargo clippy --all-targets -- -D warnings
+	cargo clippy --no-default-features --all-targets -- -D warnings
 
 fmt:
 	cargo fmt
+
+fmt-check:
+	cargo fmt --check
 
 clean:
 	cargo clean
