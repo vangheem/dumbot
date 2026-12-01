@@ -24,21 +24,29 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          latest=$(gh api releases --jq '[.[] | .tag_name | ltrimstr("v") | split(".") | map(tonumber)] | max | join(".")')
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '
+            [.[] | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+              | ltrimstr("v") | split(".") | map(tonumber)] | max | join(".")')
           echo "Newest published release: v$latest"
-          ids=$(gh api "actions/runs?per_page=100" --arg latest "$latest" --jq '
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" --jq '
             .workflow_runs[]
             | select(.name == "Release" and .conclusion == "failure")
             | select((.head_branch // "") | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
             | select(.run_attempt <= 1)
             | select((now - (.created_at | fromdateiso8601)) < 86400)
-            | select((.head_branch | ltrimstr("v") | split(".") | map(tonumber)) >= ($latest | split(".") | map(tonumber)))
-            | .id')
-          if [ -z "$ids" ]; then
+            | "\(.id) \(.head_branch)"')
+          if [ -z "$runs" ]; then
             echo "No failed release builds to retry."
             exit 0
           fi
-          for id in $ids; do
-            echo "Re-running the failed jobs of run $id"
-            gh run rerun "$id" --failed || true
+          printf '%s\n' "$runs" | while read -r id tag; do
+            case "$tag" in v*) ;; *) continue ;; esac
+            newer=$(jq -n --arg a "${tag#v}" --arg b "$latest" \
+              '($a | split(".") | map(tonumber)) >= ($b | split(".") | map(tonumber))')
+            if [ "$newer" = true ]; then
+              echo "Re-running the failed jobs of run $id ($tag)"
+              gh run rerun "$id" --failed || true
+            else
+              echo "Not retrying run $id ($tag): v$latest is already published."
+            fi
           done
