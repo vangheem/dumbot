@@ -65,6 +65,9 @@ struct App {
     screen: Screen,
     tab: Tab,
     bots: BTreeMap<String, Bot>,
+    /// Whether the server's status has arrived since connecting (until then, `bots` is empty
+    /// because it's loading, not because there are none).
+    loaded: bool,
     /// Sessions being worked in.
     active: HashSet<String>,
     /// Bots whose run is being started, with the step it's on (by this app or the server).
@@ -160,6 +163,7 @@ fn init() -> App {
         screen: Screen::Bots,
         tab: Tab::Run,
         bots: BTreeMap::new(),
+        loaded: false,
         active: HashSet::new(),
         starting: BTreeMap::new(),
         browser: None,
@@ -405,6 +409,7 @@ impl App {
         self.store.remote = None;
         let _ = self.store.save();
         self.bots.clear();
+        self.loaded = false;
         self.active.clear();
         self.starting.clear();
         self.chats.clear();
@@ -812,6 +817,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 match res {
                     Ok(st) => {
                         s.server_error = None;
+                        s.loaded = true;
                         if st.bots != s.bots {
                             s.bots = st.bots;
                         }
@@ -1116,7 +1122,9 @@ fn bots_screen(s: &App, k: &Kit) -> El {
                 ),
         );
     }
-    if s.bots.is_empty() && s.server_error.is_none() {
+    if !s.loaded && s.server_error.is_none() {
+        list = list.child(muted(k, "Loading bots…"));
+    } else if s.bots.is_empty() && s.server_error.is_none() {
         list = list.child(muted(k, "No bots yet. Tap New bot to make one."));
     }
     for (slug, bot) in &s.bots {
@@ -1715,6 +1723,7 @@ fn use_app_storage() {
 }
 
 fn demo(s: &mut App) {
+    s.loaded = true;
     s.backend = Some(Backend::Remote(Server {
         addr: "home.lan:7457".into(),
         fingerprint: None,
