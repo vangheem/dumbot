@@ -16,6 +16,7 @@ pub fn run(args: &[String]) -> bool {
         Some("mcp") => crate::mcp::cli(&args[2..]),
         Some("install-server") => crate::server::install(&args[2..]),
         Some("uninstall-server") => crate::server::uninstall(),
+        Some("update") => update(),
         Some("connect") => connect(&args[2..]),
         Some("disconnect") => disconnect(),
         // The shell wrapper bots' commands run through (see `env`).
@@ -52,6 +53,7 @@ const USAGE: &str = "dumBot: bots that rewrite themselves, run through opencode.
   dumbot mcp <bot> add|remove|list   MCP servers a bot installs for itself (`dumbot mcp x` for help)
   dumbot connect <host[:port]>   manage the bots on a dumBot server (pairs on first use)
   dumbot disconnect              manage this computer's bots again
+  dumbot update                  install the latest release now (and restart the server, if any)
   dumbot install-app             add dumbot.app to ~/Applications (macOS)
   dumbot uninstall-app";
 
@@ -79,6 +81,23 @@ fn wake(args: &[String]) -> Result<()> {
     let sched = schedule::parse(&when.join(" "), now)?;
     let b = bots::update(&slug, |b| schedule::apply(b, sched, note, now))?;
     println!("{}: {}", b.name, schedule::describe(&b, now));
+    Ok(())
+}
+
+fn update() -> Result<()> {
+    let current = crate::update::current();
+    let tag = crate::update::latest_release()?;
+    if !crate::update::is_newer(&tag, current) {
+        println!("dumbot v{current} is the latest release.");
+        return Ok(());
+    }
+    println!("Updating dumbot v{current} to {tag}…");
+    crate::update::update_self(&tag)?;
+    if crate::server::restart_if_installed()? {
+        println!("Restarted the dumBot server on {tag}.");
+    } else {
+        println!("Updated to {tag}.");
+    }
     Ok(())
 }
 

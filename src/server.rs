@@ -604,6 +604,25 @@ fn uid() -> u32 {
     std::fs::metadata(home()).map(|m| m.uid()).unwrap_or(501)
 }
 
+/// Restarts the server service, if this machine has one, so it runs the binary now in place.
+pub fn restart_if_installed() -> Result<bool> {
+    if cfg!(target_os = "macos") {
+        if !launch_agent().exists() {
+            return Ok(false);
+        }
+        run(
+            "launchctl",
+            &["kickstart", "-k", &format!("gui/{}/{LABEL}", uid())],
+        )?;
+    } else {
+        if !home().join(".config/systemd/user").join(UNIT).exists() {
+            return Ok(false);
+        }
+        run("systemctl", &["--user", "restart", UNIT])?;
+    }
+    Ok(true)
+}
+
 pub fn uninstall() -> Result<()> {
     if cfg!(target_os = "macos") {
         let _ = run("launchctl", &["bootout", &format!("gui/{}/{LABEL}", uid())]);
