@@ -353,7 +353,7 @@ cargo run -- --snap out.png --scene demo --size 1440x900 --theme dark
 ```
 
 - `src/app/`: app state, the scheduler loop and the views (`agent.rs`: the right-hand
-  run panel).
+  run panel; `dialogs.rs`: the modal dialogs).
 - `src/bots.rs`: bot folders, `bot.json`, the `dumbot` agent and starting runs.
 - `src/schedule.rs`: parsing and describing wake-up times.
 - `src/cli.rs`: `dumbot wake`, `run` and `list`.
