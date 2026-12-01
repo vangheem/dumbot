@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::bots::{self, Bot, Sandbox};
 use crate::context::HostContext;
 use crate::opencode::{Client, Snapshot};
-use crate::remote::{Reply, Server};
+use crate::remote::{Reply, Resend, Server};
 use crate::schedule::{self, Item, Schedule};
 use crate::store::{self, ModelRef, Store};
 use crate::{container, env, mcp};
@@ -184,12 +184,23 @@ impl Backend {
         let v = match self {
             Backend::Local => handle(req, step)?,
             Backend::Remote(server) => {
-                // Starting a run may build the image first, which takes minutes.
-                let timeout = match req {
-                    Request::StartRun { .. } => Duration::from_secs(30 * 60),
-                    _ => Duration::from_secs(60),
+                // Starting a run may build the image first, which takes minutes. Requests
+                // that only read are sent again when a try is lost to a restarting server
+                // or a dropped connection (see `exchange`); ones that act aren't.
+                let (timeout, resend) = match req {
+                    Request::StartRun { .. } => (Duration::from_secs(30 * 60), Resend::No),
+                    Request::Status
+                    | Request::Files { .. }
+                    | Request::Instructions
+                    | Request::Env
+                    | Request::BotMcp
+                    | Request::InstalledMcp { .. }
+                    | Request::Snapshot { .. }
+                    | Request::Models
+                    | Request::Doctor => (Duration::from_secs(60), Resend::Yes),
+                    _ => (Duration::from_secs(60), Resend::No),
                 };
-                match server.call(&serde_json::to_value(&req)?, timeout, step)? {
+                match server.call(&serde_json::to_value(&req)?, timeout, resend, step)? {
                     Reply::Ok(v) => v,
                     Reply::Unpaired { .. } => {
                         return Err(anyhow!(

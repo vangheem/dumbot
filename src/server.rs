@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -95,6 +96,10 @@ fn listen_arg(args: &[String]) -> Result<String> {
     }
 }
 
+/// Connections with a request being served. The updater waits for them to finish before
+/// it restarts the server, so an update doesn't cut a request off mid-answer.
+static SERVING: AtomicUsize = AtomicUsize::new(0);
+
 fn serve(listen: &str) -> Result<()> {
     let id = Identity::load("server")?;
     let cfg = remote::server_config(&id)?;
@@ -122,11 +127,14 @@ fn serve(listen: &str) -> Result<()> {
         let Ok(stream) = stream else { continue };
         let cfg = cfg.clone();
         std::thread::spawn(move || {
+            SERVING.fetch_add(1, Ordering::Relaxed);
             let peer = stream
                 .peer_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_default();
-            if let Err(e) = connection(stream, cfg) {
+            let res = connection(stream, cfg);
+            SERVING.fetch_sub(1, Ordering::Relaxed);
+            if let Err(e) = res {
                 eprintln!("{peer}: {e:#}");
             }
         });
@@ -440,6 +448,13 @@ fn updater() {
         match crate::update::latest_release() {
             Ok(tag) if crate::update::is_newer(&tag, crate::update::current()) => {
                 while !api::starting().is_empty() {
+                    std::thread::sleep(SCAN);
+                }
+                // Let requests being served finish, so the restart doesn't cut them off.
+                // A browser view someone leaves open shouldn't hold updates back, so at
+                // most half a minute.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while SERVING.load(Ordering::Relaxed) > 0 && Instant::now() < deadline {
                     std::thread::sleep(SCAN);
                 }
                 match crate::update::update_self(&tag) {

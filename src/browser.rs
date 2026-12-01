@@ -12,6 +12,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -48,20 +49,48 @@ fn tag() -> String {
     format!("{NAME}:{:016x}", h.finish())
 }
 
+/// `docker`, given up to a minute: a command that hasn't answered by then (a wedged
+/// daemon, a container that won't stop) gives up rather than hang its caller, which for
+/// `status` is a request the app is waiting on.
 fn docker(args: &[&str]) -> Result<String> {
-    let out = Command::new("docker")
+    docker_within(args, Duration::from_secs(60))
+}
+
+/// `docker`, bounded tighter. `info`'s status call uses it, so a browser container that
+/// has stopped answering delays one request by seconds, not every request after it.
+fn docker_within(args: &[&str], within: Duration) -> Result<String> {
+    let mut child = Command::new("docker")
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("run docker")?;
-    if !out.status.success() {
-        return Err(anyhow!(
+    let deadline = Instant::now() + within;
+    let status = loop {
+        if let Some(st) = child.try_wait().context("run docker")? {
+            break Some(st);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let out = child.wait_with_output().context("read docker's answer")?;
+    match status {
+        Some(st) if st.success() => Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()),
+        Some(_) => Err(anyhow!(
             "docker {}: {}",
             args.first().unwrap_or(&""),
             String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        )),
+        None => Err(anyhow!(
+            "docker {} didn't answer within {} seconds",
+            args.first().unwrap_or(&""),
+            within.as_secs()
+        )),
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 static ENSURE: Mutex<()> = Mutex::new(());
@@ -236,12 +265,15 @@ pub struct Info {
 
 /// How the server browser is doing, and who's waiting on you in it.
 pub fn info() -> Info {
-    let status = docker(&["exec", NAME, "browse", "status", "--json"])
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let status = docker_within(
+        &["exec", NAME, "browse", "status", "--json"],
+        Duration::from_secs(10),
+    )
+    .ok()
+    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
     let Some(st) = status else {
         return Info {
-            problem: Some("The server browser isn't running yet.".into()),
+            problem: Some("The server browser isn't answering.".into()),
             handoffs: Vec::new(),
         };
     };

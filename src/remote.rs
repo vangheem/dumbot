@@ -384,15 +384,35 @@ pub enum Reply {
     },
 }
 
+/// Whether a request may be sent again after a try failed once the request had already
+/// reached the server: safe when it only reads, which a lost reply can't change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resend {
+    /// The request acts (starts a run, answers the agent); the user repeats it by hand.
+    No,
+    /// The request only reads.
+    Yes,
+}
+
+/// What became of a connection that sent its request: an answer — even an error the server
+/// itself reported, which is final — or no answer at all.
+enum Served {
+    Done(Result<Reply>),
+    Lost(anyhow::Error),
+}
+
 impl Server {
     /// Sends `request`, calling `step` for each progress line, and returns the result.
+    /// `resend` decides whether the request may go again when a try failed after it had
+    /// already reached the server.
     pub fn call(
         &self,
         request: &Value,
         timeout: Duration,
+        resend: Resend,
         step: &(dyn Fn(&str) + Sync),
     ) -> Result<Reply> {
-        Ok(self.exchange(request, timeout, step)?.0)
+        Ok(self.exchange(request, timeout, resend, step)?.0)
     }
 
     /// Connects, sends `request` and returns the connection, to read the answer from, and
@@ -440,38 +460,41 @@ impl Server {
         Ok(self.connect(request, timeout)?.0)
     }
 
-    /// `call`, and the fingerprint of the server's certificate.
+    /// A call that fails is tried again, spread over about seven seconds, before the app
+    /// hears about it: a server that was restarting (an update), or a tunnel connection
+    /// that had dropped, is usually back by then. A failure before the request is sent
+    /// can't have been acted on, so those always get the extra tries; after it was sent,
+    /// only requests that may be sent again (`resend`) do.
     fn exchange(
         &self,
         request: &Value,
         timeout: Duration,
+        resend: Resend,
         step: &(dyn Fn(&str) + Sync),
     ) -> Result<(Reply, String)> {
-        let (mut r, server_fp) = self.connect(request, timeout)?;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if r.read_line(&mut line).context("read from the server")? == 0 {
-                return Err(anyhow!("the server closed the connection"));
+        let mut last = None;
+        for attempt in 0..4u32 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(1 << (attempt - 1)));
             }
-            let v: Value = serde_json::from_str(&line)?;
-            if let Some(s) = v["step"].as_str() {
-                step(s);
-                continue;
+            let (mut r, server_fp) = match self.connect(request, timeout) {
+                Ok(c) => c,
+                Err(e) => {
+                    last = Some(e);
+                    continue;
+                }
+            };
+            match reply(&mut r, &server_fp, step) {
+                Served::Done(res) => return res.map(|v| (v, server_fp)),
+                Served::Lost(e) => {
+                    last = Some(e);
+                    if resend != Resend::Yes {
+                        break;
+                    }
+                }
             }
-            // Keeps a slow request's connection (and any proxy on the way) from going idle.
-            if v["ping"] == true {
-                continue;
-            }
-            if v["unpaired"] == true {
-                let code = pairing_code(&server_fp, &Identity::load("client")?.fingerprint());
-                return Ok((Reply::Unpaired { code }, server_fp));
-            }
-            if let Some(e) = v["err"].as_str() {
-                return Err(anyhow!("{e}"));
-            }
-            return Ok((Reply::Ok(v["ok"].clone()), server_fp));
         }
+        Err(last.expect("the first attempt always runs"))
     }
 
     /// Asks to pair, or checks whether the server has approved this app. Either way the
@@ -484,19 +507,63 @@ impl Server {
 
     /// `pair`, with the name the server lists this app under.
     pub fn pair_as(&self, name: &str) -> Result<(Server, Option<String>)> {
-        let (reply, fp) = self.exchange(
+        let (mut r, fp) = self.connect(
             &json!({ "op": "hello", "name": name }),
             Duration::from_secs(10),
-            &|_| {},
         )?;
+        // One try only: whoever calls this already retries at their own pace.
+        let res = match reply(&mut r, &fp, &|_| {}) {
+            Served::Done(res) => res,
+            Served::Lost(e) => return Err(e),
+        };
         let pinned = Server {
             addr: self.addr.clone(),
             fingerprint: Some(fp),
         };
-        Ok(match reply {
+        Ok(match res? {
             Reply::Ok(_) => (pinned, None),
             Reply::Unpaired { code, .. } => (pinned, Some(code)),
         })
+    }
+}
+
+/// Reads the answer from a connection that sent its request, for the server `server_fp`.
+fn reply(
+    r: &mut BufReader<rustls::StreamOwned<rustls::ClientConnection, Sock>>,
+    server_fp: &str,
+    step: &(dyn Fn(&str) + Sync),
+) -> Served {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match r.read_line(&mut line).context("read from the server") {
+            Err(e) => return Served::Lost(e),
+            Ok(0) => return Served::Lost(anyhow!("the server closed the connection")),
+            Ok(_) => {}
+        }
+        let v: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => return Served::Lost(e.into()),
+        };
+        if let Some(s) = v["step"].as_str() {
+            step(s);
+            continue;
+        }
+        // Keeps a slow request's connection (and any proxy on the way) from going idle.
+        if v["ping"] == true {
+            continue;
+        }
+        if v["unpaired"] == true {
+            let code = match Identity::load("client") {
+                Ok(id) => pairing_code(server_fp, &id.fingerprint()),
+                Err(e) => return Served::Lost(e),
+            };
+            return Served::Done(Ok(Reply::Unpaired { code }));
+        }
+        if let Some(e) = v["err"].as_str() {
+            return Served::Done(Err(anyhow!("{e}")));
+        }
+        return Served::Done(Ok(Reply::Ok(v["ok"].clone())));
     }
 }
 
