@@ -49,7 +49,223 @@ pub struct Snapshot {
     pub entries: Vec<Entry>,
     pub running: bool,
     pub permissions: Vec<Permission>,
+    /// Questions the agent is waiting on (opencode's forms).
+    #[serde(default)]
+    pub forms: Vec<Form>,
     pub usage: Usage,
+}
+
+/// A question from the agent: one or more fields to answer, as opencode sends them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Form {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    pub fields: Vec<FormField>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FormField {
+    pub key: String,
+    /// `string`, `number`, `integer`, `boolean`, `multiselect` or `external` (a link to open).
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: String,
+    pub description: String,
+    pub placeholder: String,
+    pub required: bool,
+    pub hidden: bool,
+    pub options: Vec<FormOption>,
+    /// Whether an answer of one's own is allowed besides the options.
+    pub custom: bool,
+    pub default: Value,
+    pub url: String,
+    /// Shown only when every condition holds for the answers above it.
+    pub when: Vec<FormWhen>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FormOption {
+    pub value: String,
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FormWhen {
+    pub key: String,
+    /// `eq` or `neq`.
+    pub op: String,
+    pub value: Value,
+}
+
+impl FormField {
+    pub fn label(&self) -> &str {
+        if self.title.is_empty() {
+            &self.key
+        } else {
+            &self.title
+        }
+    }
+
+    /// Whether to show it, given the answers to the fields above it.
+    pub fn visible(&self, answers: &serde_json::Map<String, Value>) -> bool {
+        !self.hidden
+            && self.when.iter().all(|w| {
+                let v = answers.get(&w.key).unwrap_or(&Value::Null);
+                (v == &w.value) == (w.op != "neq")
+            })
+    }
+
+    /// The options picked: `picks` (what the user chose) when there is one, else the
+    /// default's. Booleans pick `"true"` or `"false"`.
+    pub fn picked(&self, picks: Option<&Vec<String>>) -> Vec<String> {
+        if let Some(p) = picks {
+            return p.clone();
+        }
+        match &self.default {
+            Value::String(s) => vec![s.clone()],
+            Value::Bool(b) => vec![b.to_string()],
+            Value::Array(a) => a
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    /// The picks after tapping option `value`: toggled in a multiselect, else the only one.
+    pub fn pick(&self, picks: Option<&Vec<String>>, value: &str) -> Vec<String> {
+        if self.kind != "multiselect" {
+            return vec![value.to_string()];
+        }
+        let mut p = self.picked(picks);
+        match p.iter().position(|x| x == value) {
+            Some(i) => {
+                p.remove(i);
+            }
+            None => p.push(value.to_string()),
+        }
+        p
+    }
+
+    /// Whether it takes typed text: free text, a number, or an answer of one's own.
+    pub fn typed(&self) -> bool {
+        match self.kind.as_str() {
+            "number" | "integer" => true,
+            "string" => self.options.is_empty() || self.custom,
+            "multiselect" => self.custom,
+            _ => false,
+        }
+    }
+
+    /// The typed text's placeholder.
+    pub fn hint(&self) -> String {
+        if !self.placeholder.is_empty() {
+            return self.placeholder.clone();
+        }
+        if !self.options.is_empty() {
+            return "Or your own answer".into();
+        }
+        match &self.default {
+            Value::Null => String::new(),
+            Value::String(d) => d.clone(),
+            d => d.to_string(),
+        }
+    }
+}
+
+impl Form {
+    /// The fields to show, given what's been picked and typed so far.
+    pub fn shown(
+        &self,
+        picks: &dyn Fn(&str) -> Option<Vec<String>>,
+        typed: &dyn Fn(&str) -> String,
+    ) -> Vec<&FormField> {
+        let so_far = self.collect(picks, typed, false).unwrap_or_default();
+        self.fields
+            .iter()
+            .filter(|f| f.kind == "external" || f.visible(&so_far))
+            .collect()
+    }
+
+    /// The answer to send, from what's picked (`picks`, by field key) and typed (`typed`), or
+    /// what's still missing.
+    pub fn answer(
+        &self,
+        picks: &dyn Fn(&str) -> Option<Vec<String>>,
+        typed: &dyn Fn(&str) -> String,
+    ) -> Result<serde_json::Map<String, Value>, String> {
+        self.collect(picks, typed, true)
+    }
+
+    /// `strict`: fail on a missing or malformed answer; otherwise leave it out.
+    fn collect(
+        &self,
+        picks: &dyn Fn(&str) -> Option<Vec<String>>,
+        typed: &dyn Fn(&str) -> String,
+        strict: bool,
+    ) -> Result<serde_json::Map<String, Value>, String> {
+        let mut out = serde_json::Map::new();
+        for f in &self.fields {
+            if f.kind == "external" {
+                continue;
+            }
+            if f.hidden {
+                if !f.default.is_null() {
+                    out.insert(f.key.clone(), f.default.clone());
+                }
+                continue;
+            }
+            if !f.visible(&out) {
+                continue;
+            }
+            let picked = f.picked(picks(&f.key).as_ref());
+            let own = typed(&f.key).trim().to_string();
+            let value = match f.kind.as_str() {
+                "boolean" => picked.first().map(|p| Value::Bool(p == "true")),
+                "multiselect" => {
+                    let mut all = picked;
+                    if f.custom && !own.is_empty() {
+                        all.push(own);
+                    }
+                    (!all.is_empty()).then(|| json!(all))
+                }
+                "number" | "integer" => {
+                    let parsed = if own.is_empty() {
+                        Ok((!f.default.is_null()).then(|| f.default.clone()))
+                    } else if f.kind == "integer" {
+                        own.parse::<i64>()
+                            .map(|n| Some(json!(n)))
+                            .map_err(|_| format!("{} needs a whole number", f.label()))
+                    } else {
+                        own.parse::<f64>()
+                            .map(|n| Some(json!(n)))
+                            .map_err(|_| format!("{} needs a number", f.label()))
+                    };
+                    match parsed {
+                        Ok(v) => v,
+                        Err(e) if strict => return Err(e),
+                        Err(_) => None,
+                    }
+                }
+                _ if !own.is_empty() && (f.options.is_empty() || f.custom) => Some(json!(own)),
+                _ => picked.into_iter().next().map(Value::String),
+            };
+            match value {
+                Some(v) => {
+                    out.insert(f.key.clone(), v);
+                }
+                None if f.required && strict => {
+                    return Err(format!("{} needs an answer", f.label()));
+                }
+                None => {}
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// A session's model and what it has used so far.
@@ -312,6 +528,24 @@ impl Client {
         Ok(())
     }
 
+    pub fn reply_form(&self, id: &str, form: &str, answer: Value) -> Result<()> {
+        self.post(
+            &format!("/api/session/{id}/form/{form}/reply"),
+            json!({ "answer": answer }),
+        )?;
+        Ok(())
+    }
+
+    pub fn cancel_form(&self, id: &str, form: &str) -> Result<()> {
+        let r = self
+            .agent
+            .delete(&format!("{}/api/session/{id}/form/{form}", self.url))
+            .set("Authorization", &self.auth)
+            .call();
+        map_err(r)?;
+        Ok(())
+    }
+
     /// Ids of the sessions being worked in right now, counting a session as working while
     /// any of its subagents are (it goes idle while it waits for their reports).
     pub fn active_sessions(&self) -> Result<std::collections::HashSet<String>> {
@@ -340,7 +574,16 @@ impl Client {
         let permissions = self
             .get(&format!("/api/session/{id}/permission"))
             .unwrap_or(Value::Null);
+        let forms = self
+            .get(&format!("/api/session/{id}/form"))
+            .unwrap_or(Value::Null);
         Ok(Snapshot {
+            forms: forms["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| serde_json::from_value(f.clone()).ok())
+                .collect(),
             entries: messages["data"]
                 .as_array()
                 .map(|m| m.iter().rev().flat_map(entries).collect())
@@ -453,4 +696,72 @@ fn tool_summary(input: &Value) -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_a_form_as_opencode_sends_it() {
+        let form: Form = serde_json::from_value(json!({
+            "id": "frm_1",
+            "sessionID": "ses_1",
+            "title": "Deploy?",
+            "fields": [
+                { "key": "env", "type": "string", "required": true,
+                  "options": [{ "value": "prod", "label": "Production" },
+                              { "value": "staging", "label": "Staging" }] },
+                { "key": "why", "type": "string", "required": true,
+                  "when": [{ "key": "env", "op": "eq", "value": "prod" }] },
+                { "key": "notify", "type": "boolean", "default": true },
+                { "key": "regions", "type": "multiselect", "custom": true,
+                  "options": [{ "value": "us", "label": "US" }, { "value": "eu", "label": "EU" }] },
+                { "key": "replicas", "type": "integer" },
+                { "key": "docs", "type": "external", "url": "https://example.com" }
+            ]
+        }))
+        .unwrap();
+        let none = |_: &str| None;
+        let empty = |_: &str| String::new();
+        assert_eq!(
+            form.answer(&none, &empty),
+            Err("env needs an answer".into())
+        );
+        // `why` only shows (and is only required) for production.
+        let staging = |k: &str| (k == "env").then(|| vec!["staging".to_string()]);
+        assert_eq!(form.shown(&staging, &empty).len(), 5);
+        assert_eq!(
+            Value::Object(form.answer(&staging, &empty).unwrap()),
+            json!({ "env": "staging", "notify": true })
+        );
+        let prod = |k: &str| match k {
+            "env" => Some(vec!["prod".to_string()]),
+            "regions" => Some(form.fields[3].pick(None, "eu")),
+            _ => None,
+        };
+        let typed = |k: &str| match k {
+            "why" => "hotfix".to_string(),
+            "regions" => "ap".to_string(),
+            "replicas" => "3".to_string(),
+            _ => String::new(),
+        };
+        assert_eq!(form.shown(&prod, &typed).len(), 6);
+        assert_eq!(
+            Value::Object(form.answer(&prod, &typed).unwrap()),
+            json!({ "env": "prod", "why": "hotfix", "notify": true,
+                    "regions": ["eu", "ap"], "replicas": 3 })
+        );
+        let bad = |k: &str| {
+            if k == "replicas" {
+                "lots".into()
+            } else {
+                typed(k)
+            }
+        };
+        assert_eq!(
+            form.answer(&prod, &bad),
+            Err("replicas needs a whole number".into())
+        );
+    }
 }

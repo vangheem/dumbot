@@ -219,6 +219,9 @@ struct App {
     chat_inflight: bool,
     next_chat_poll: f64,
     composer: TextEdit,
+    /// Answers being filled in on the agent's questions, by `<form id>/<field key>`.
+    form_picks: HashMap<String, Vec<String>>,
+    form_text: HashMap<String, TextEdit>,
     models: Vec<ComboboxOption>,
     models_loading: bool,
     model_combo: ComboboxState,
@@ -287,6 +290,8 @@ fn init() -> App {
         chat_inflight: false,
         next_chat_poll: 0.0,
         composer: TextEdit::new(""),
+        form_picks: HashMap::new(),
+        form_text: HashMap::new(),
         models: Vec::new(),
         models_loading: false,
         model_combo: ComboboxState::default(),
@@ -589,6 +594,31 @@ impl App {
         self.composer = TextEdit::new("");
         self.busy = true;
         self.session_call(SessionAction::Prompt { text });
+    }
+
+    /// Sends the answer to the agent's question `form`, or says what's missing.
+    fn answer_form(&mut self, form: &opencode::Form) {
+        let prefix = format!("{}/", form.id);
+        let answer = form.answer(
+            &|key| self.form_picks.get(&format!("{prefix}{key}")).cloned(),
+            &|key| {
+                self.form_text
+                    .get(&format!("{prefix}{key}"))
+                    .map(|t| t.text.clone())
+                    .unwrap_or_default()
+            },
+        );
+        match answer {
+            Ok(answer) => {
+                self.form_picks.retain(|k, _| !k.starts_with(&prefix));
+                self.form_text.retain(|k, _| !k.starts_with(&prefix));
+                self.session_call(SessionAction::Answer {
+                    form: form.id.clone(),
+                    answer: answer.into(),
+                });
+            }
+            Err(e) => self.notify(e, true),
+        }
     }
 
     fn session_call(&mut self, action: SessionAction) {
@@ -2354,6 +2384,9 @@ fn agent_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             for p in &snap.permissions {
                 transcript = transcript.child(permission(k, p));
             }
+            for f in &snap.forms {
+                transcript = transcript.child(question(s, k, f));
+            }
             if running {
                 transcript = transcript.child(
                     row()
@@ -2655,6 +2688,132 @@ fn permission(k: &Kit, p: &opencode::Permission) -> El {
                 .child(btn("Reject", "reject", ButtonVariant::Ghost)),
         )
         .key(format!("perm/{}", p.id))
+}
+
+/// A question from the agent: its fields (options to tap, text to type) and Send.
+fn question(s: &App, k: &Kit, f: &opencode::Form) -> El {
+    let id = |key: &str| format!("{}/{key}", f.id);
+    let picks = |key: &str| s.form_picks.get(&id(key)).cloned();
+    let typed = |key: &str| {
+        s.form_text
+            .get(&id(key))
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
+    };
+    let title = if f.title.is_empty() {
+        "The bot has a question".to_string()
+    } else {
+        f.title.clone()
+    };
+    let mut card = col()
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(k.c.warning.bg)
+        .child(
+            text(title)
+                .font(k.ty.ui_medium)
+                .color(k.c.warning.fg)
+                .wrap(),
+        );
+    let blank = TextEdit::new("");
+    for field in f.shown(&picks, &typed) {
+        let fid = id(&field.key);
+        let mut label = field.label().to_string();
+        if field.required {
+            label.push_str(" *");
+        }
+        card = card.child(text(label).font(k.ty.ui).color(k.c.warning.fg).wrap());
+        if !field.description.is_empty() {
+            card = card.child(
+                text(field.description.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        }
+        if field.kind == "external" {
+            card = card.child(
+                text(field.url.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap(),
+            );
+            continue;
+        }
+        let options: Vec<(String, String)> = if field.kind == "boolean" {
+            vec![("true".into(), "Yes".into()), ("false".into(), "No".into())]
+        } else {
+            field
+                .options
+                .iter()
+                .map(|o| (o.value.clone(), o.label.clone()))
+                .collect()
+        };
+        if !options.is_empty() {
+            let picked = field.picked(s.form_picks.get(&fid));
+            let mut opts = row().w_full().gap(6.0).flex_wrap();
+            for (value, label) in options {
+                let on = picked.contains(&value);
+                let (field, fid) = (field.clone(), fid.clone());
+                opts = opts.child(
+                    small(
+                        &label,
+                        if on {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Outline
+                        },
+                    )
+                    .on_press(move |s: &mut App| {
+                        let p = field.pick(s.form_picks.get(&fid), &value);
+                        s.form_picks.insert(fid.clone(), p);
+                    })
+                    .build(k),
+                );
+            }
+            card = card.child(opts);
+        }
+        if field.typed() {
+            let placeholder = field.hint();
+            let fid = fid.clone();
+            card = card.child(
+                TextInput::new(s.form_text.get(&fid).unwrap_or(&blank))
+                    .placeholder(&placeholder)
+                    .width(None)
+                    .on_edit(move |s: &mut App| {
+                        s.form_text
+                            .entry(fid.clone())
+                            .or_insert_with(|| TextEdit::new(""))
+                    })
+                    .build(k),
+            );
+        }
+    }
+    let (send, dismiss) = (f.clone(), f.id.clone());
+    card.child(
+        row()
+            .gap(6.0)
+            .flex_wrap()
+            .child(
+                small("Send answer", ButtonVariant::Contrast)
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut App| s.answer_form(&send))
+                    .build(k),
+            )
+            .child(
+                small("Dismiss", ButtonVariant::Ghost)
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut App| {
+                        s.session_call(SessionAction::Dismiss {
+                            form: dismiss.clone(),
+                        })
+                    })
+                    .build(k),
+            ),
+    )
+    .key(format!("form/{}", f.id))
 }
 
 fn env_dialog(s: &App, e: &EnvEdit, k: &Kit, layer: &mut Vec<El>) {
@@ -3640,6 +3799,7 @@ fn demo(s: &mut App) {
             ],
             running: false,
             permissions: Vec::new(),
+            forms: Vec::new(),
             usage: opencode::Usage {
                 model: Some(ModelRef::parse("demo/Claude Haiku").unwrap()),
                 input: 1_204,

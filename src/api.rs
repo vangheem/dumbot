@@ -120,10 +120,26 @@ pub enum Change {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionAction {
-    Prompt { text: String },
+    Prompt {
+        text: String,
+    },
     Interrupt,
-    Permission { request: String, decision: String },
-    SetModel { model: ModelRef },
+    Permission {
+        request: String,
+        decision: String,
+    },
+    /// Answers a question (form) from the agent.
+    Answer {
+        form: String,
+        answer: Value,
+    },
+    /// Declines to answer it.
+    Dismiss {
+        form: String,
+    },
+    SetModel {
+        model: ModelRef,
+    },
 }
 
 /// The bots and what their containers are doing.
@@ -395,6 +411,8 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
                 SessionAction::Permission { request, decision } => {
                     c.reply_permission(&session, &request, &decision)?
                 }
+                SessionAction::Answer { form, answer } => c.reply_form(&session, &form, answer)?,
+                SessionAction::Dismiss { form } => c.cancel_form(&session, &form)?,
                 SessionAction::SetModel { model } => c.set_model(&session, &model)?,
             }
             ok(Value::Null)
