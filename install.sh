@@ -87,10 +87,27 @@ mv -f "$dir/dumbot.new" "$dir/dumbot"
 "$dir/dumbot" help >/dev/null 2>&1 || die "the installed dumbot doesn't run on this machine"
 say "Installed dumbot to $dir/dumbot"
 
-case ":$PATH:" in
-    *":$dir:"*) ;;
-    *) say "Note: $dir isn't on your PATH; add it (e.g. in ~/.profile): export PATH=\"$dir:\$PATH\"" ;;
-esac
+# A link in /usr/local/bin, which every shell has on its PATH (including `ssh host dumbot …`,
+# which doesn't read ~/.profile).
+link=/usr/local/bin/dumbot
+if [ "$dir/dumbot" != "$link" ] && [ -d /usr/local/bin ]; then
+    if [ -w /usr/local/bin ]; then
+        ln -sf "$dir/dumbot" "$link" && say "Linked $link"
+    elif has sudo; then
+        say "Linking $link (needs sudo)…"
+        if sudo ln -sf "$dir/dumbot" "$link" </dev/tty; then
+            say "Linked $link"
+        else
+            say "Couldn't link $link"
+        fi
+    fi
+fi
+if [ ! -e "$link" ]; then
+    case ":$PATH:" in
+        *":$dir:"*) ;;
+        *) say "Note: $dir isn't on your PATH; add it (e.g. in ~/.profile): export PATH=\"$dir:\$PATH\"" ;;
+    esac
+fi
 has docker || say "Note: bots run in Docker, which isn't installed: https://docs.docker.com/engine/install/"
 if [ "$server" = 0 ] && ! has opencode; then
     say "Note: the app uses opencode (your models and logins): https://opencode.ai"
