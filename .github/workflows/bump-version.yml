@@ -56,18 +56,20 @@ jobs:
           echo "next=$next" >> "$GITHUB_OUTPUT"
           echo "Bumping $current → $next"
 
-      - name: Update Cargo.toml and Cargo.lock
+      - name: Update Cargo.toml and the lockfiles
         env:
           CURRENT: ${{ steps.version.outputs.current }}
           NEXT: ${{ steps.version.outputs.next }}
         run: |
           # Only the package's own version line, the first `version =` in Cargo.toml.
           sed -i "0,/^version = \"$CURRENT\"/s//version = \"$NEXT\"/" Cargo.toml
-          # The lockfile entry directly under `name = "dumbot"`.
-          perl -0pi -e "s/(name = \"dumbot\"\nversion = )\"\Q$CURRENT\E\"/\${1}\"$NEXT\"/" Cargo.lock
+          # The lockfile entries directly under `name = "dumbot"` (the phone apps' too).
+          for lock in Cargo.lock mobile/Cargo.lock; do
+            perl -0pi -e "s/(name = \"dumbot\"\nversion = )\"\Q$CURRENT\E\"/\${1}\"$NEXT\"/" "$lock"
+            grep -A1 '^name = "dumbot"' "$lock" | grep -q "version = \"$NEXT\""
+          done
           git diff
           grep -q "^version = \"$NEXT\"" Cargo.toml
-          grep -A1 '^name = "dumbot"' Cargo.lock | grep -q "version = \"$NEXT\""
 
       - name: Commit, tag and push
         env:
