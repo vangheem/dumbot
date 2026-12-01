@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow};
 /// Set by the bundle's launcher, so the app knows it was opened as an app.
 pub const LAUNCHED_FROM_APP: &str = "DUMBOT_APP_BUNDLE";
 
+#[cfg(target_os = "macos")]
 const BUNDLE_ID: &str = "com.github.vangheem.dumbot";
 #[cfg(target_os = "macos")]
 const ICNS: &[u8] = include_bytes!("../assets/dumbot.icns");
@@ -51,6 +52,7 @@ fn brew_opt_path(exe: &Path) -> Option<PathBuf> {
 
 /// The launcher: picks up the login shell's PATH (apps opened from Finder get a bare one, and
 /// dumbot needs `opencode`), then becomes the real binary.
+#[cfg(target_os = "macos")]
 fn launcher(binary: &Path) -> String {
     let bin = binary.display().to_string().replace('\'', r"'\''");
     format!(
@@ -64,6 +66,7 @@ exec '{bin}' "$@"
     )
 }
 
+#[cfg(target_os = "macos")]
 fn info_plist(version: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
