@@ -8,8 +8,8 @@ the tool bots run inside their containers. `README.md` covers what it does for u
 
 - `src/`: the `dumbot` crate.
   - `app/`: the desktop app (Rune UI). `mod.rs` holds the state, scheduler loop and
-    layout; `agent.rs` the right-hand run panel. `view.rs`: the server browser's viewer
-    in the app.
+    layout; `agent.rs` the right-hand run panel; `dialogs.rs` the modal dialogs.
+    `view.rs`: the server browser's viewer in the app.
   - `api.rs`: every operation on bots as a `Request`; `handle` runs it on the machine the
     bots live on, whether that's this computer or a server.
   - `remote.rs` (pairing, mutual TLS by fingerprint), `transport.rs` (TCP or WebSocket),
