@@ -3,6 +3,8 @@
 
 use super::*;
 
+use rune::Link;
+
 pub(super) fn agent_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(bot) = s.bot() else {
         return col().w_full().h_full().padding(16.0).center().child(
@@ -331,17 +333,16 @@ fn entry(k: &Kit, e: &Entry) -> El {
                 .py(8.0)
                 .radius(10.0)
                 .fill(k.c.bg_accent)
-                .child(
-                    text(t.clone())
-                        .font(k.ty.body)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .selectable(true),
-                ),
+                .child(user_text(k, t, k.c.text_base)),
         ),
-        Entry::Text(t) => col()
-            .w_full()
-            .child(Markdown::new(t.clone()).selectable(true).build(k)),
+        Entry::Text(t) => col().w_full().child(
+            Markdown::new(t.clone())
+                .selectable(true)
+                .on_link_tx(|_s: &mut App, url, tx| {
+                    let _ = tx.open_url(url);
+                })
+                .build(k),
+        ),
         Entry::Reasoning(t) => text(t.clone())
             .font(k.ty.small)
             .color(k.c.text_faint)
@@ -381,6 +382,21 @@ fn entry(k: &Kit, e: &Entry) -> El {
     }
 }
 
+/// The user's own words in a bubble: bare web addresses become links that open outside the app.
+fn user_text(k: &Kit, t: &str, color: rune::Color) -> El {
+    let mut e = text(t.to_string())
+        .font(k.ty.body)
+        .color(color)
+        .wrap()
+        .selectable(true);
+    for (span, url) in opencode::url_spans(t) {
+        e = e.link(Link::new(span, url));
+    }
+    e.on_link(|_s: &mut App, url, tx| {
+        let _ = tx.open_url(url);
+    })
+}
+
 /// A message the user sent that the run hasn't taken yet: subdued, and marked queued while
 /// it works, until it lands in the transcript.
 fn queued(k: &Kit, m: &opencode::Queued, running: bool) -> El {
@@ -392,13 +408,7 @@ fn queued(k: &Kit, m: &opencode::Queued, running: bool) -> El {
             .gap(4.0)
             .radius(10.0)
             .fill(k.c.layer_01)
-            .child(
-                text(m.text.clone())
-                    .font(k.ty.body)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .selectable(true),
-            )
+            .child(user_text(k, &m.text, k.c.text_muted))
             .child(
                 text(if running {
                     "queued until this run finishes"

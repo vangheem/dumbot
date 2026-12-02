@@ -36,6 +36,77 @@ pub enum Entry {
     Error(String),
 }
 
+/// Bare web addresses in an entry's text: the byte span each one covers, and the URL to open
+/// for it (a `www.…` without a scheme opens as `https://…`). The scan stops at whitespace and
+/// at brackets and quotes, and leaves off a trailing `,` `.` `;` `:` `!` `?` that reads as
+/// punctuation rather than part of the address. The apps turn the spans into clickable links.
+pub fn url_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    const STOP: &str = "()[]{}<>\"'`|";
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let scheme = ["https://", "http://"]
+            .iter()
+            .find(|m| {
+                rest.get(..m.len())
+                    .is_some_and(|r| r.eq_ignore_ascii_case(m))
+            })
+            .map(|m| m.len());
+        let bare = scheme.is_none()
+            && rest.starts_with("www.")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+        if scheme.is_none() && !bare {
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let mut end = i;
+        for (p, ch) in text[i..].char_indices() {
+            if ch.is_whitespace() || STOP.contains(ch) {
+                break;
+            }
+            end = i + p + ch.len_utf8();
+        }
+        let body = text[i..end].trim_end_matches(|c| ",.;:!?".contains(c));
+        // `www.` alone is a word; an address needs something after its scheme.
+        let ok = if bare {
+            body.get(4..).is_some_and(|rest| rest.contains('.'))
+        } else {
+            body.len() > scheme.unwrap_or(0)
+        };
+        if ok {
+            let url = if bare {
+                format!("https://{body}")
+            } else {
+                body.to_string()
+            };
+            spans.push((i..i + body.len(), url));
+            i += body.len();
+        } else {
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    spans
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::url_spans;
+
+    #[test]
+    fn finds_addresses_in_prose() {
+        let t = "See https://Example.com/a?b=1, plus www.foo.co/x. and http://x.io#y) ok";
+        let spans = url_spans(t);
+        assert_eq!(spans[0].1, "https://Example.com/a?b=1");
+        assert_eq!(spans[1].1, "https://www.foo.co/x");
+        assert_eq!(&t[spans[1].0.clone()], "www.foo.co/x");
+        assert_eq!(spans[2].1, "http://x.io#y");
+        let bare = "no link here, www alone is too.";
+        assert!(url_spans(bare).is_empty());
+    }
+}
+
 /// A message the user sent to a run that hasn't taken it yet. A working run holds it in
 /// opencode's queue, so it only lands in the transcript when the run finishes; the apps
 /// show it subdued until then.
