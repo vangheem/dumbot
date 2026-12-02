@@ -107,6 +107,7 @@ pub enum Request {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
+    Name(String),
     Model(Option<ModelRef>),
     Schedule {
         schedule: Schedule,
@@ -336,16 +337,24 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
         Request::Files { slug } => to(bots::files(&slug)),
         Request::Create { name, purpose } => to(bots::create(&name, &purpose)?),
         Request::Delete { slug } => to(bots::delete(&slug)?),
-        Request::UpdateBot { slug, change } => to(bots::update(&slug, |b| match change {
-            Change::Model(m) => b.model = m,
-            Change::Schedule {
-                schedule,
-                note,
-                now,
-            } => schedule::apply(b, schedule, note, now),
-            Change::RemoveWakeup(item) => schedule::remove(b, item),
-            Change::Sandbox(s) => b.sandbox = s,
-        })?),
+        Request::UpdateBot { slug, change } => {
+            if let Change::Name(n) = &change
+                && n.trim().is_empty()
+            {
+                return Err(anyhow!("give the bot a name"));
+            }
+            to(bots::update(&slug, |b| match change {
+                Change::Name(n) => b.name = n.trim().into(),
+                Change::Model(m) => b.model = m,
+                Change::Schedule {
+                    schedule,
+                    note,
+                    now,
+                } => schedule::apply(b, schedule, note, now),
+                Change::RemoveWakeup(item) => schedule::remove(b, item),
+                Change::Sandbox(s) => b.sandbox = s,
+            })?)
+        }
         Request::Instructions => to(store::instructions()),
         Request::SaveInstructions { text } => to(store::save_instructions(&text)?),
         Request::Env => {
@@ -589,6 +598,14 @@ mod tests {
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["op"], "update_bot");
+        let back: Request = serde_json::from_value(v).unwrap();
+        assert!(matches!(back, Request::UpdateBot { .. }));
+        let r = Request::UpdateBot {
+            slug: "x".into(),
+            change: Change::Name("Butler".into()),
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["change"]["name"], "Butler");
         let back: Request = serde_json::from_value(v).unwrap();
         assert!(matches!(back, Request::UpdateBot { .. }));
     }

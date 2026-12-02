@@ -36,6 +36,41 @@ pub enum Entry {
     Error(String),
 }
 
+/// A message the user sent to a run that hasn't taken it yet. A working run holds it in
+/// opencode's queue, so it only lands in the transcript when the run finishes; the apps
+/// show it subdued until then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Queued {
+    pub text: String,
+    /// How many user messages this text was in the transcript when it was queued, so a
+    /// repeat of an earlier message only counts as landed when a new copy appears.
+    seen: usize,
+}
+
+impl Queued {
+    pub fn new(text: String, snap: Option<&Snapshot>) -> Queued {
+        Queued {
+            seen: snap.map(|s| s.user_count(&text)).unwrap_or(0),
+            text,
+        }
+    }
+
+    /// Whether the run has taken the message: a new copy is in the transcript.
+    pub fn landed(&self, snap: &Snapshot) -> bool {
+        snap.user_count(&self.text) > self.seen
+    }
+}
+
+impl Snapshot {
+    /// How many user messages in the transcript say exactly `text`.
+    fn user_count(&self, text: &str) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e, Entry::User(t) if t == text))
+            .count()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Permission {
     pub id: String,
@@ -701,6 +736,25 @@ fn tool_summary(input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queued_message_lands_only_when_a_new_copy_appears() {
+        let snap = |texts: &[&str]| Snapshot {
+            entries: texts.iter().map(|t| Entry::User((*t).into())).collect(),
+            ..Snapshot::default()
+        };
+        let empty = snap(&[]);
+        let msg = Queued::new("continue".into(), Some(&empty));
+        assert!(!msg.landed(&empty));
+        // A copy that was already in the transcript when queued doesn't land it.
+        let had_one = snap(&["continue"]);
+        assert!(!Queued::new("continue".into(), Some(&had_one)).landed(&had_one));
+        // The flushed copy does.
+        assert!(msg.landed(&had_one));
+        // And a second copy lands one queued against the first.
+        let again = Queued::new("continue".into(), Some(&had_one));
+        assert!(again.landed(&snap(&["continue", "continue"])));
+    }
 
     #[test]
     fn answers_a_form_as_opencode_sends_it() {

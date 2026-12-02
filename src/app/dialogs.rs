@@ -668,6 +668,7 @@ static EMPTY_VARS: std::collections::BTreeMap<String, String> = std::collections
 fn close_dialogs(s: &mut App) {
     s.confirm = None;
     s.new_bot = None;
+    s.rename = None;
     s.instructions = None;
     s.env_edit = None;
     s.show_issues = false;
@@ -788,6 +789,29 @@ pub(super) fn dialogs(s: &App, k: &Kit, layer: &mut Vec<El>) {
             ),
             vec![label(k, "Name"), name, label(k, "Purpose"), purpose],
             vec![cancel(k), create],
+            k,
+            layer,
+        );
+    }
+    if let Some((slug, edit)) = &s.rename {
+        let name = TextInput::new(edit)
+            .placeholder("Inbox triager")
+            .width(None)
+            .on_edit(|s: &mut App| &mut s.rename.as_mut().expect("dialog open").1)
+            .build(k);
+        let rename = Button::new("Rename")
+            .variant(ButtonVariant::Contrast)
+            .on_press(|s: &mut App| s.rename_bot())
+            .build(k);
+        let title = s.bots.get(slug).map_or("Rename bot", |b| b.name.as_str());
+        modal(
+            "rename",
+            &format!("Rename {title}"),
+            Some(
+                "Its folder and settings stay as they are; the bot is told the new name on its next run.",
+            ),
+            vec![label(k, "Name"), name],
+            vec![cancel(k), rename],
             k,
             layer,
         );

@@ -123,6 +123,12 @@ pub(super) fn agent_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             }
         }
     }
+    // Messages sent that the run hasn't taken yet: subdued until it does.
+    if let Some(msgs) = id.as_ref().and_then(|id| s.pending.get(id)) {
+        for (i, m) in msgs.iter().enumerate() {
+            transcript = transcript.child(queued(k, m, running).key(format!("q{i}")));
+        }
+    }
 
     let mut options = vec![ComboboxOption::new("", "Default model")];
     options.extend(s.models.iter().cloned());
@@ -373,6 +379,36 @@ fn entry(k: &Kit, e: &Entry) -> El {
             .wrap()
             .selectable(true),
     }
+}
+
+/// A message the user sent that the run hasn't taken yet: subdued, and marked queued while
+/// it works, until it lands in the transcript.
+fn queued(k: &Kit, m: &opencode::Queued, running: bool) -> El {
+    row().w_full().child(row().grow(1.0)).child(
+        col()
+            .max_w(380.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(4.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .child(
+                text(m.text.clone())
+                    .font(k.ty.body)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .selectable(true),
+            )
+            .child(
+                text(if running {
+                    "queued until this run finishes"
+                } else {
+                    "sending…"
+                })
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+            ),
+    )
 }
 
 fn permission(k: &Kit, p: &opencode::Permission) -> El {

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use dumbot::api::{self, Backend, Change, Request, SessionAction};
 use dumbot::bots::{self, Bot};
-use dumbot::opencode::{self, Entry, Snapshot};
+use dumbot::opencode::{self, Entry, Queued, Snapshot};
 use dumbot::remote::{self, Server};
 use dumbot::schedule;
 use dumbot::store::{ModelRef, Store};
@@ -99,6 +99,9 @@ struct App {
     chat_seq: u64,
     files_error: Option<String>,
     next_chat_poll: f64,
+    /// Messages sent to a run it hasn't taken yet, by session: shown subdued in the
+    /// transcript until they land in it.
+    pending: HashMap<String, Vec<Queued>>,
     composer: TextEdit,
     /// Answers being filled in on the agent's questions, by `<form id>/<field key>`.
     form_picks: HashMap<String, Vec<String>>,
@@ -106,6 +109,8 @@ struct App {
     busy: bool,
     new_name: TextEdit,
     new_purpose: TextEdit,
+    /// The new name being typed for the open bot; the screen shows while it is.
+    rename: Option<TextEdit>,
     confirm_delete: bool,
     toast: Option<(String, bool)>,
     toast_until: Option<f64>,
@@ -190,12 +195,14 @@ fn init() -> App {
         chat_seq: 0,
         files_error: None,
         next_chat_poll: 0.0,
+        pending: HashMap::new(),
         composer: TextEdit::new(""),
         form_picks: HashMap::new(),
         form_text: HashMap::new(),
         busy: false,
         new_name: TextEdit::new(""),
         new_purpose: TextEdit::new(""),
+        rename: None,
         confirm_delete: false,
         toast: None,
         toast_until: None,
@@ -294,7 +301,7 @@ impl App {
 
     /// Back one screen; false on the bot list (the system takes it).
     fn back(&mut self) -> bool {
-        if self.picker.take().is_some() {
+        if self.rename.take().is_some() || self.picker.take().is_some() {
             return true;
         }
         if self.confirm_delete {
@@ -418,6 +425,7 @@ impl App {
         self.active.clear();
         self.starting.clear();
         self.chats.clear();
+        self.pending.clear();
         self.browser = None;
         self.server_error = None;
         self.screen = Screen::Bots;
@@ -490,7 +498,53 @@ impl App {
             return self.run_now();
         }
         self.composer = TextEdit::new("");
-        self.session_call(SessionAction::Prompt { text });
+        self.send_prompt(text);
+    }
+
+    /// Sends `text` to the shown run, and shows it subdued until the run takes it: a working
+    /// run holds it in opencode's queue, so it only lands in the transcript when it finishes.
+    fn send_prompt(&mut self, text: String) {
+        let (Some(slug), Some(session)) = (self.selected().map(str::to_string), self.session_id())
+        else {
+            return;
+        };
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let msg = Queued::new(text.clone(), self.chats.get(&session));
+        self.pending.entry(session.clone()).or_default().push(msg);
+        self.busy = true;
+        let done_session = session.clone();
+        self.bg(
+            move || {
+                backend.call::<()>(Request::Session {
+                    slug,
+                    session,
+                    action: SessionAction::Prompt { text },
+                })
+            },
+            move |s, res, tx| {
+                s.busy = false;
+                s.next_chat_poll = 0.0;
+                s.next_scan = 0.0;
+                tx.wake_after(Duration::from_millis(300));
+                if let Err(e) = res {
+                    // It never reached the run: take it back off the queue.
+                    s.unqueue(&done_session);
+                    s.notify(format!("{e:#}"), true);
+                }
+            },
+        );
+    }
+
+    /// Takes the newest message queued on `session` back: sending it failed.
+    fn unqueue(&mut self, session: &str) {
+        if let Some(q) = self.pending.get_mut(session) {
+            q.pop();
+            if q.is_empty() {
+                self.pending.remove(session);
+            }
+        }
     }
 
     /// Sends the answer to the agent's question `form`, or says what's missing.
@@ -589,6 +643,33 @@ impl App {
                 }
             },
         );
+    }
+
+    /// Opens the rename screen for the open bot, with its current name.
+    fn open_rename(&mut self) {
+        let name = self.bot().map_or(String::new(), |b| b.name.clone());
+        let mut edit = TextEdit::new(&name);
+        edit.focused = true;
+        self.rename = Some(edit);
+    }
+
+    /// Renames the open bot to what was typed.
+    fn rename_bot(&mut self) {
+        let name = self.rename.as_ref().map(|e| e.text.trim().to_string());
+        let (Some(name), Some(slug)) = (name, self.selected().map(str::to_string)) else {
+            return;
+        };
+        if name.is_empty() {
+            return self.notify("Give the bot a name.", true);
+        }
+        self.rename = None;
+        let req = Request::UpdateBot {
+            slug: slug.clone(),
+            change: Change::Name(name),
+        };
+        self.call(req, move |s: &mut App, bot: Bot, _| {
+            s.bots.insert(slug, bot);
+        });
     }
 
     fn delete_bot(&mut self) {
@@ -920,6 +1001,13 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                     Ok(snap) => {
                         s.chat_error = None;
                         let running = snap.running;
+                        // Messages the run took leave the queue; the rest keep waiting.
+                        if let Some(q) = s.pending.get_mut(&id) {
+                            q.retain(|m| !m.landed(&snap));
+                            if q.is_empty() {
+                                s.pending.remove(&id);
+                            }
+                        }
                         if s.chats.get(&id) != Some(&snap) {
                             s.chats.insert(id, snap);
                             s.reload_files();
@@ -953,6 +1041,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let bottom = bottom.max(cx.keyboard_inset());
     let body = match (&s.backend, &s.screen) {
         (None, _) => connect_screen(s, &k),
+        (Some(_), _) if s.rename.is_some() => rename_screen(s, &k),
         (Some(_), _) if s.picker.is_some() => model_screen(s, &k),
         (Some(_), Screen::Bots) => bots_screen(s, &k),
         (Some(_), Screen::NewBot) => new_bot_screen(s, &k),
@@ -1272,6 +1361,37 @@ fn new_bot_screen(s: &App, k: &Kit) -> El {
         .child(scroller(body))
 }
 
+/// Renames the open bot: the current name, a field for the new one, and Rename.
+fn rename_screen(s: &App, k: &Kit) -> El {
+    let Some(edit) = &s.rename else {
+        return el();
+    };
+    let body = col()
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .child(
+            TextInput::new(edit)
+                .label("Name")
+                .placeholder("Inbox triager")
+                .width(None)
+                .on_edit(|s: &mut App| s.rename.as_mut().expect("rename open"))
+                .build(k),
+        )
+        .child(
+            Button::new("Rename")
+                .variant(ButtonVariant::Contrast)
+                .disabled(edit.text.trim().is_empty())
+                .on_press(|s: &mut App| s.rename_bot())
+                .build(k),
+        );
+    col()
+        .w_full()
+        .h_full()
+        .child(header(k, "Rename bot", true, Vec::new()))
+        .child(scroller(body))
+}
+
 fn bot_screen(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
     let delete = small("Delete", ButtonVariant::GhostFaint)
         .on_press(|s: &mut App| s.confirm_delete = true)
@@ -1418,6 +1538,12 @@ fn run_tab(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
             }
         }
     }
+    // Messages sent that the run hasn't taken yet: subdued until it does.
+    if let Some(msgs) = id.as_ref().and_then(|id| s.pending.get(id)) {
+        for (i, m) in msgs.iter().enumerate() {
+            transcript = transcript.child(queued(k, m, running).key(format!("q{i}")));
+        }
+    }
     let mut actions = row().w_full().gap(6.0).items_center();
     if bot.runs.len() > 1 {
         actions = actions.child(
@@ -1535,12 +1661,19 @@ fn schedule_tab(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
         s.model_name(s.default_model.as_ref(), "opencode default")
     );
     let slug = slug.to_string();
-    let mut list = col().w_full().padding(12.0).gap(8.0).child(setting_row(
-        k,
-        "Model",
-        s.model_name(bot.model.as_ref(), &default),
-        move |s: &mut App| s.open_picker(Some(slug.clone())),
-    ));
+    let mut list = col()
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .child(setting_row(k, "Name", bot.name.clone(), |s: &mut App| {
+            s.open_rename()
+        }))
+        .child(setting_row(
+            k,
+            "Model",
+            s.model_name(bot.model.as_ref(), &default),
+            move |s: &mut App| s.open_picker(Some(slug.clone())),
+        ));
     list = list.child(
         text("Schedule")
             .font(k.ty.ui_medium)
@@ -1664,6 +1797,36 @@ fn entry(k: &Kit, e: &Entry) -> El {
             .truncate(),
         Entry::Error(e) => error_text(k, e.clone()),
     }
+}
+
+/// A message the user sent that the run hasn't taken yet: subdued, and marked queued while
+/// it works, until it lands in the transcript.
+fn queued(k: &Kit, m: &Queued, running: bool) -> El {
+    row().w_full().child(row().grow(1.0)).child(
+        col()
+            .max_w(300.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(4.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .child(
+                text(m.text.clone())
+                    .font(k.ty.body)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .selectable(true),
+            )
+            .child(
+                text(if running {
+                    "queued until this run finishes"
+                } else {
+                    "sending…"
+                })
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+            ),
+    )
 }
 
 fn permission(k: &Kit, p: &opencode::Permission) -> El {
@@ -1945,6 +2108,11 @@ fn spec() -> AppSpec<App> {
                 demo(s);
                 s.screen = Screen::Bot("inbox-triager".into());
                 s.picker = Some(Some("inbox-triager".into()));
+            }),
+            ("rename", |s: &mut App| {
+                demo(s);
+                s.screen = Screen::Bot("inbox-triager".into());
+                s.open_rename();
             }),
             ("bot", |s: &mut App| {
                 demo(s);

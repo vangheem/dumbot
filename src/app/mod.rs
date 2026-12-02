@@ -224,6 +224,9 @@ struct App {
     chats: HashMap<String, Snapshot>,
     chat_inflight: bool,
     next_chat_poll: f64,
+    /// Messages sent to a run it hasn't taken yet, by session: shown subdued in the
+    /// transcript until they land in it.
+    pending: HashMap<String, Vec<opencode::Queued>>,
     composer: TextEdit,
     /// Answers being filled in on the agent's questions, by `<form id>/<field key>`.
     form_picks: HashMap<String, Vec<String>>,
@@ -235,6 +238,8 @@ struct App {
     busy: bool,
     confirm: Option<Confirm>,
     new_bot: Option<(TextEdit, TextEdit)>,
+    /// The bot being renamed and the name being typed, by slug.
+    rename: Option<(String, TextEdit)>,
     tab: Tab,
     sched: SchedForm,
     day_combo: ComboboxState,
@@ -295,6 +300,7 @@ fn init() -> App {
         chats: HashMap::new(),
         chat_inflight: false,
         next_chat_poll: 0.0,
+        pending: HashMap::new(),
         composer: TextEdit::new(""),
         form_picks: HashMap::new(),
         form_text: HashMap::new(),
@@ -305,6 +311,7 @@ fn init() -> App {
         busy: false,
         confirm: None,
         new_bot: None,
+        rename: None,
         tab: Tab::Files,
         sched: SchedForm::default(),
         day_combo: ComboboxState::default(),
@@ -598,8 +605,50 @@ impl App {
             return self.run_now();
         }
         self.composer = TextEdit::new("");
+        self.send_prompt(text);
+    }
+
+    /// Sends `text` to the shown run, and shows it subdued until the run takes it: a working
+    /// run holds it in opencode's queue, so it only lands in the transcript when it finishes.
+    fn send_prompt(&mut self, text: String) {
+        let (Some(slug), Some(session)) = (self.selected.clone(), self.session_id()) else {
+            return;
+        };
+        let msg = opencode::Queued::new(text.clone(), self.chats.get(&session));
+        self.pending.entry(session.clone()).or_default().push(msg);
         self.busy = true;
-        self.session_call(SessionAction::Prompt { text });
+        let done_session = session.clone();
+        let backend = self.backend.clone();
+        self.bg(
+            move || {
+                backend.call::<()>(Request::Session {
+                    slug,
+                    session,
+                    action: SessionAction::Prompt { text },
+                })
+            },
+            move |s, res, tx| {
+                s.busy = false;
+                s.next_chat_poll = 0.0;
+                s.next_scan = 0.0;
+                tx.wake_after(Duration::from_millis(300));
+                if let Err(e) = res {
+                    // It never reached the run: take it back off the queue.
+                    s.unqueue(&done_session);
+                    s.notify(e.to_string(), true);
+                }
+            },
+        );
+    }
+
+    /// Takes the newest message queued on `session` back: sending it failed.
+    fn unqueue(&mut self, session: &str) {
+        if let Some(q) = self.pending.get_mut(session) {
+            q.pop();
+            if q.is_empty() {
+                self.pending.remove(session);
+            }
+        }
     }
 
     /// Sends the answer to the agent's question `form`, or says what's missing.
@@ -761,6 +810,37 @@ impl App {
             if let (Some(id), Some(m)) = (b.last_session(), effective) {
                 self.switch_model(vec![(slug, id.to_string())], m);
             }
+        }
+    }
+
+    /// Opens the rename dialog for the selected bot, with its current name.
+    fn open_rename(&mut self) {
+        let Some(slug) = self.selected.clone() else {
+            return;
+        };
+        let name = self
+            .bots
+            .get(&slug)
+            .map_or(String::new(), |b| b.name.clone());
+        let mut edit = TextEdit::new(&name);
+        edit.focused = true;
+        self.rename = Some((slug, edit));
+    }
+
+    /// Renames the bot in the open dialog.
+    fn rename_bot(&mut self) {
+        let Some((slug, name)) = self
+            .rename
+            .as_ref()
+            .map(|(slug, edit)| (slug.clone(), edit.text.trim().to_string()))
+        else {
+            return;
+        };
+        if name.is_empty() {
+            return self.notify("Give the bot a name.", true);
+        }
+        if self.update_bot(&slug, Change::Name(name)).is_some() {
+            self.rename = None;
         }
     }
 
@@ -1278,6 +1358,7 @@ impl App {
         self.containers.clear();
         self.active.clear();
         self.chats.clear();
+        self.pending.clear();
         self.progress.clear();
         self.server_starting.clear();
         self.server_browser = None;
@@ -1547,6 +1628,13 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                     Ok(snap) => {
                         s.chat_error = None;
                         let running = snap.running;
+                        // Messages the run took leave the queue; the rest keep waiting.
+                        if let Some(q) = s.pending.get_mut(&id) {
+                            q.retain(|m| !m.landed(&snap));
+                            if q.is_empty() {
+                                s.pending.remove(&id);
+                            }
+                        }
                         if s.chats.get(&id) != Some(&snap) {
                             s.chats.insert(id, snap);
                             s.reload_files();
@@ -1765,6 +1853,7 @@ fn bot_menu(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_close(|s: &mut App| s.bot_menu = false)
         .placement(rune_kit::Placement::BottomEnd)
         .min_width(200.0)
+        .item(item("Rename…", |s| s.open_rename()))
         .item(item("Schedule", |s| s.tab = Tab::Schedule))
         .item(item("Environment…", |s| s.open_env(s.selected.clone())))
         .item(item("MCP…", |s| s.open_mcp(s.selected.clone())))
@@ -1973,16 +2062,11 @@ fn main_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .truncate(),
     );
 
-    let mut list = col()
-        .w(220.0)
-        .h_full()
-        .gap(2.0)
-        .padding(8.0)
-        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
+    let mut items = col().w_full().gap(2.0);
     for (path, _) in &s.files {
         let selected = s.file.as_ref() == Some(path);
         let p = path.clone();
-        list = list.child(
+        items = items.child(
             row()
                 .w_full()
                 .px(8.0)
@@ -2008,6 +2092,14 @@ fn main_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .key(format!("file/{path}")),
         );
     }
+    let list = col()
+        .w(220.0)
+        .h_full()
+        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(items.padding(8.0));
     let body = s
         .file
         .as_ref()
@@ -2412,6 +2504,21 @@ pub fn main() {
                     ],
                 });
             }),
+            ("queued", |s: &mut App| {
+                demo(s);
+                let id = "ses_demo".to_string();
+                if let Some(c) = s.chats.get_mut(&id) {
+                    c.running = true;
+                }
+                let snap = s.chats.get(&id);
+                s.pending.insert(
+                    id,
+                    vec![
+                        opencode::Queued::new("Also check the spam folder.".into(), snap),
+                        opencode::Queued::new("And CC me on the reply.".into(), snap),
+                    ],
+                );
+            }),
             ("environment", |s: &mut App| {
                 demo(s);
                 let mut e = EnvEdit::open(Some("inbox-triager".into()), env::Env::default());
@@ -2498,6 +2605,12 @@ pub fn main() {
             ("bot-menu", |s: &mut App| {
                 demo(s);
                 s.bot_menu = true;
+            }),
+            ("rename", |s: &mut App| {
+                demo(s);
+                let mut edit = TextEdit::new("Inbox zero");
+                edit.focused = true;
+                s.rename = Some(("inbox-triager".into(), edit));
             }),
             ("upload", |s: &mut App| {
                 demo(s);
