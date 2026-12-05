@@ -76,7 +76,8 @@ from source into `~/.local/bin`.
   starts its first run, where it works out how to do its job and picks a schedule.
 - The bot's markdown files, rendered, refreshed as runs change them.
 - Each run's model, token usage and cost, and its transcript: tool calls, permission requests to allow or reject, a composer to
-  message the run, and **Stop**.
+  message the run, and **Stop**. What a run used is kept with its history, and a bot's
+  totals by model sit under its model picker.
 - A **Schedule** tab listing each wake-up (a one-off, an interval, each weekly rule) with its
   next time and note, to remove any of them or add one: once on a day and time, weekly on
   chosen days, or repeating every so many minutes, hours or days.

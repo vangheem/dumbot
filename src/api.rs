@@ -314,6 +314,43 @@ fn bot_client(slug: &str) -> Result<Client> {
     }
 }
 
+/// Records what finished runs used, on their `Run`s and into the bots' per-model totals.
+/// A run with no recorded usage whose session has left the active set has finished: it's
+/// fetched once, and the record's presence marks it counted, so this costs one fetch per
+/// finished run and nothing at all once caught up. A run too recent to have started
+/// working yet is left for the next sweep; one whose session can't be read anymore (a run
+/// from before bots had containers) is recorded empty, which stops it being tried again.
+pub fn record_usage(bots: &mut BTreeMap<String, Bot>, active: &HashSet<String>) {
+    let now = bots::now();
+    for (slug, b) in bots.iter_mut() {
+        let mut found = Vec::new();
+        for r in b.runs.iter().rev() {
+            if r.usage.is_some() {
+                break; // the runs below it are recorded too
+            }
+            if active.contains(&r.session) || now - r.started < 120 {
+                continue; // working, or not far enough along to say
+            }
+            let u = bot_client(slug)
+                .and_then(|c| c.snapshot(&r.session))
+                .map(|s| s.usage)
+                .unwrap_or_default();
+            found.push((r.session.clone(), u));
+        }
+        if found.is_empty() {
+            continue;
+        }
+        let Ok(fresh) = bots::update(slug, |b| {
+            for (session, u) in &found {
+                b.record_usage(session, u.clone());
+            }
+        }) else {
+            continue;
+        };
+        *b = fresh;
+    }
+}
+
 // ---- the work -----------------------------------------------------------------------------
 
 pub fn handle(req: Request, step: Step) -> Result<Value> {
@@ -323,8 +360,10 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
         Request::Status => {
             let states = container::states().unwrap_or_default();
             let active = active(&states);
+            let mut bots = bots::list();
+            record_usage(&mut bots, &active);
             to(Status {
-                bots: bots::list(),
+                bots,
                 states,
                 active,
                 starting: starting(),

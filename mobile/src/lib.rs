@@ -1461,7 +1461,10 @@ fn run_tab(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
         .and_then(|id| bot.runs.iter().find(|r| &r.session == id))
     {
         let mut line = schedule::when(r.started, now);
-        if let Some(u) = snap.map(|c| &c.usage) {
+        if let Some(u) = snap
+            .map(|c| &c.usage)
+            .or_else(|| r.usage.as_ref().filter(|u| u.input + u.output > 0))
+        {
             line.push_str(&format!(" · {}", usage_line(u)));
         }
         transcript = transcript.child(
@@ -1470,6 +1473,16 @@ fn run_tab(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
                 .color(k.c.text_faint)
                 .wrap()
                 .key("usage"),
+        );
+    }
+    // What this bot has used over all its runs, by model.
+    for (key, u) in bot.usage.iter().filter(|(_, u)| u.input + u.output > 0) {
+        transcript = transcript.child(
+            text(format!("All runs · {}", usage_line(u)))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap()
+                .key(format!("usage-total/{key}")),
         );
     }
     if let Some(step) = s.starting.get(slug) {

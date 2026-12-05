@@ -27,6 +27,13 @@ pub(super) fn agent_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .map(|r| {
             let mut o = ComboboxOption::new(r.session.clone(), schedule::when(r.started, now));
             o.detail = r.reason.chars().take(60).collect();
+            if let Some(u) = r.usage.as_ref().filter(|u| u.input + u.output > 0) {
+                o.detail
+                    .push_str(&format!(" · {} out", tokens(u.output + u.reasoning)));
+                if u.cost > 0.0 {
+                    o.detail.push_str(&format!(" · ${:.2}", u.cost));
+                }
+            }
             o
         })
         .collect();
@@ -179,12 +186,23 @@ pub(super) fn agent_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             .on_press(|s: &mut App| s.send_composer())
             .build(k),
     );
-    let composer = col()
+    let mut composer = col()
         .w_full()
         .gap(8.0)
         .padding(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
-        .child(model_row)
+        .child(model_row);
+    // What this bot has used over all its runs, by model.
+    for (key, u) in bot.usage.iter().filter(|(_, u)| u.input + u.output > 0) {
+        composer = composer.child(
+            text(format!("All runs · {}", usage_line(s, u)))
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap()
+                .key(format!("usage-total/{key}")),
+        );
+    }
+    composer = composer
         .child(
             TextArea::new(&s.composer)
                 .placeholder("Message this run… (Enter to send, Shift-Enter for a newline)")
@@ -300,24 +318,28 @@ fn progress_view(s: &App, k: &Kit, p: &Progress, live: bool) -> El {
         .key("progress")
 }
 
-/// `Claude Haiku · 15.7k in (15.7k cached) · 33 out · $0.002`.
-fn usage_line(s: &App, u: &opencode::Usage) -> String {
-    let n = |v: u64| match v {
+/// `33`, `15.7k`, `2.13M` — token counts as they're shown.
+pub(super) fn tokens(v: u64) -> String {
+    match v {
         0..1_000 => v.to_string(),
         1_000..1_000_000 => format!("{:.1}k", v as f64 / 1e3),
         _ => format!("{:.2}M", v as f64 / 1e6),
-    };
+    }
+}
+
+/// `Claude Haiku · 15.7k in (15.7k cached) · 33 out · $0.002`.
+fn usage_line(s: &App, u: &opencode::Usage) -> String {
     let model = u
         .model
         .as_ref()
         .map_or("model not chosen yet".into(), |m| s.model_name(m));
     let input = u.input + u.cache_read + u.cache_write;
     let cached = u.cache_read + u.cache_write;
-    let mut line = format!("{model} · {} in", n(input));
+    let mut line = format!("{model} · {} in", tokens(input));
     if cached > 0 {
-        line.push_str(&format!(" ({} cached)", n(cached)));
+        line.push_str(&format!(" ({} cached)", tokens(cached)));
     }
-    line.push_str(&format!(" · {} out", n(u.output + u.reasoning)));
+    line.push_str(&format!(" · {} out", tokens(u.output + u.reasoning)));
     if u.cost > 0.0 {
         line.push_str(&format!(" · ${:.3}", u.cost));
     }
