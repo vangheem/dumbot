@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
+use crate::opencode::Usage;
 use crate::store::{self, ModelRef};
 
 /// How many past runs a bot remembers.
@@ -48,6 +49,9 @@ pub struct Bot {
     /// Oldest first.
     #[serde(default)]
     pub runs: Vec<Run>,
+    /// Tokens and cost over everything the bot has run, by `provider/id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub usage: BTreeMap<String, Usage>,
     /// What the bot's container gets besides opencode.
     #[serde(default, skip_serializing_if = "Sandbox::is_empty")]
     pub sandbox: Sandbox,
@@ -95,6 +99,9 @@ pub struct Run {
     pub session: String,
     pub started: i64,
     pub reason: String,
+    /// What it used, recorded once it has finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 impl Bot {
@@ -104,6 +111,30 @@ impl Bot {
 
     pub fn last_session(&self) -> Option<&str> {
         self.runs.last().map(|r| r.session.as_str())
+    }
+
+    /// Notes what a finished run used on the run, and adds it into the per-model totals.
+    /// Idempotent: a run that already has its usage stays as it is, so a second sweep
+    /// racing the first can't count it twice.
+    pub fn record_usage(&mut self, session: &str, usage: Usage) {
+        let Some(run) = self.runs.iter_mut().rev().find(|r| r.session == session) else {
+            return;
+        };
+        if run.usage.is_some() {
+            return;
+        }
+        run.usage = Some(usage.clone());
+        let Some(key) = usage.model.as_ref().map(|m| m.key()) else {
+            return;
+        };
+        let total = self.usage.entry(key).or_default();
+        total.model = usage.model;
+        total.input += usage.input;
+        total.output += usage.output;
+        total.reasoning += usage.reasoning;
+        total.cache_read += usage.cache_read;
+        total.cache_write += usage.cache_write;
+        total.cost += usage.cost;
     }
 }
 
@@ -468,6 +499,7 @@ pub fn start_run(
             session: id.clone(),
             started: now(),
             reason: reason.into(),
+            usage: None,
         },
     )?;
     let mut text = preamble(reason, notes);
@@ -492,5 +524,36 @@ mod tests {
     fn slugs() {
         assert_eq!(slugify("  Inbox Zero!  bot "), "inbox-zero-bot");
         assert_eq!(slugify("!!"), "");
+    }
+
+    #[test]
+    fn recorded_usage_sums_per_model_once() {
+        let model = ModelRef {
+            provider: "anthropic".into(),
+            id: "claude-haiku".into(),
+        };
+        let used = |cost: f64| Usage {
+            model: Some(model.clone()),
+            input: 100,
+            output: 5,
+            cost,
+            ..Usage::default()
+        };
+        let mut bot = Bot {
+            runs: vec![Run {
+                session: "s1".into(),
+                started: 0,
+                reason: "test".into(),
+                usage: None,
+            }],
+            ..Bot::default()
+        };
+        bot.record_usage("s1", used(0.10));
+        bot.record_usage("s1", used(9.0)); // a racing sweep's second record
+        let total = bot.usage.get("anthropic/claude-haiku").unwrap();
+        assert_eq!(total.input, 100);
+        assert_eq!(total.output, 5);
+        assert!((total.cost - 0.10).abs() < 1e-9);
+        assert_eq!(bot.runs[0].usage.as_ref().unwrap().cost, 0.10);
     }
 }

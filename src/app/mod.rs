@@ -2392,6 +2392,7 @@ fn demo(s: &mut App) {
         session: "ses_demo".into(),
         started: now - 600,
         reason: "scheduled wake-up".into(),
+        usage: None,
     }];
     s.bots.insert("inbox-triager".into(), inbox);
     let mut ff = bot("Fantasy football", None, None);
@@ -2686,6 +2687,7 @@ mod live_tests {
                 session: id.clone(),
                 started: bots::now(),
                 reason: "test".into(),
+                usage: None,
             },
         )
         .unwrap();
