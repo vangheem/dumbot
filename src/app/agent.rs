@@ -169,7 +169,7 @@ pub(super) fn agent_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         actions = actions.child(
             small("New run", ButtonVariant::Outline)
                 .disabled(running)
-                .on_press(|s: &mut App| s.run_now())
+                .on_press(|s: &mut App| s.prompt_run())
                 .build(k),
         );
     }

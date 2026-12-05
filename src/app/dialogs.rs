@@ -1,5 +1,5 @@
-//! The modal dialogs: env vars, container settings and issues, MCP servers, file
-//! upload, server connect/pairing, the confirm modals, and the modal scaffolding
+//! The modal dialogs: run now, env vars, container settings and issues, MCP servers,
+//! file upload, server connect/pairing, the confirm modals, and the modal scaffolding
 //! (modal, cancel, label) they are all built from.
 
 use super::*;
@@ -665,10 +665,35 @@ fn connect_dialog(s: &App, c: &ConnectEdit, k: &Kit, layer: &mut Vec<El>) {
 
 static EMPTY_VARS: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
 
+/// The "Run now" dialog: a last chance to tell the bot what to focus on before its run.
+fn run_dialog(s: &App, slug: &str, edit: &TextEdit, k: &Kit, layer: &mut Vec<El>) {
+    let area = TextArea::new(edit)
+        .placeholder("What should this run focus on?")
+        .auto_grow(3, 10)
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.new_run.as_mut().expect("dialog open").1)
+        .build(k);
+    let start = Button::new("Start run")
+        .variant(ButtonVariant::Contrast)
+        .on_press(|s: &mut App| s.start_new_run())
+        .build(k);
+    let title = format!("Run {}", s.bots.get(slug).map_or(slug, |b| b.name.as_str()));
+    modal(
+        "run-now",
+        &title,
+        Some("What you type becomes your message to the bot. Leave it empty to start a plain run."),
+        vec![area],
+        vec![cancel(k), start],
+        k,
+        layer,
+    );
+}
+
 fn close_dialogs(s: &mut App) {
     s.confirm = None;
     s.new_bot = None;
     s.rename = None;
+    s.new_run = None;
     s.instructions = None;
     s.env_edit = None;
     s.show_issues = false;
@@ -746,6 +771,9 @@ pub(super) fn dialogs(s: &App, k: &Kit, layer: &mut Vec<El>) {
             k,
             layer,
         );
+    }
+    if let Some((slug, edit)) = &s.new_run {
+        run_dialog(s, slug, edit, k, layer);
     }
     if let Some(e) = &s.env_edit {
         env_dialog(s, e, k, layer);

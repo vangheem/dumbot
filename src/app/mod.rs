@@ -240,6 +240,8 @@ struct App {
     new_bot: Option<(TextEdit, TextEdit)>,
     /// The bot being renamed and the name being typed, by slug.
     rename: Option<(String, TextEdit)>,
+    /// The "Run now" dialog: the bot's slug and the guidance being typed.
+    new_run: Option<(String, TextEdit)>,
     tab: Tab,
     sched: SchedForm,
     day_combo: ComboboxState,
@@ -312,6 +314,7 @@ fn init() -> App {
         confirm: None,
         new_bot: None,
         rename: None,
+        new_run: None,
         tab: Tab::Files,
         sched: SchedForm::default(),
         day_combo: ComboboxState::default(),
@@ -593,6 +596,48 @@ impl App {
                 (!msg.is_empty()).then_some(msg),
             );
         }
+    }
+
+    /// Opens the "Run now" dialog for the selected bot, with any half-typed chat message
+    /// already in it.
+    fn prompt_run(&mut self) {
+        if let Some(slug) = self.selected.clone() {
+            let mut edit = self.composer.clone();
+            edit.focused = true;
+            self.new_run = Some((slug, edit));
+        }
+    }
+
+    /// Starts the run configured in the "Run now" dialog, the typed guidance becoming the
+    /// user's message. A run may have started since the dialog opened: a wake-up due while
+    /// it was open isn't held back for it.
+    fn start_new_run(&mut self) {
+        let Some((slug, guidance)) = self
+            .new_run
+            .as_ref()
+            .map(|(slug, edit)| (slug.clone(), edit.text.trim().to_string()))
+        else {
+            return;
+        };
+        let taken = self
+            .bots
+            .get(&slug)
+            .is_some_and(|b| self.is_running(b) || self.is_starting(&slug));
+        if taken {
+            self.notify(
+                "This bot already has a run going — wait for it to finish.",
+                true,
+            );
+            return;
+        }
+        self.new_run = None;
+        self.composer = TextEdit::new("");
+        self.start_run(
+            slug,
+            "started by the user".into(),
+            Vec::new(),
+            (!guidance.is_empty()).then_some(guidance),
+        );
     }
 
     /// Sends the composer to the shown run, or starts a run with it when there is none.
@@ -1776,7 +1821,7 @@ fn toolbar_actions(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             .child(
                 small("Run now", ButtonVariant::Contrast)
                     .disabled(running)
-                    .on_press(|s: &mut App| s.run_now())
+                    .on_press(|s: &mut App| s.prompt_run())
                     .build(k),
             )
             .child(bot_menu(s, k, layer));

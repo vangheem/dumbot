@@ -81,7 +81,8 @@ from source into `~/.local/bin`.
 - A **Schedule** tab listing each wake-up (a one-off, an interval, each weekly rule) with its
   next time and note, to remove any of them or add one: once on a day and time, weekly on
   chosen days, or repeating every so many minutes, hours or days.
-- **Run now** (with the composer text as a message, if any).
+- **Run now** opens a small dialog where you can tell the bot what to focus on; what you
+  type becomes your message to it for that run.
 - **Upload…** in the bot's **•••** menu (or drop files and folders on the bot) copies them into
   the bot's `files/`, wherever it runs, for it to use and refer to; the Files tab lists them.
 - A default model (bottom of the sidebar) and a model per bot. Changing either also switches
