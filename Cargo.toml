@@ -1,6 +1,6 @@
 [package]
 name = "dumbot"
-version = "0.6.12"
+version = "0.6.13"
 edition = "2024"
 description = "Self-rewriting markdown bots that run on a schedule through opencode"
 license = "MIT"
@@ -10,6 +10,7 @@ repository = "https://github.com/vangheem/dumbot"
 anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
 rcgen = "0.13"
 ring = "0.17"
 rune = { optional = true, git = "https://github.com/anomalyco/rune", rev = "e98ea23b788069dcf5327d71a4507ce1a9404bbe", features = ["native-file-dialog"] }

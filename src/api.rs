@@ -160,6 +160,18 @@ pub struct Status {
     /// The UTC offset (seconds) of the clock bots' weekly rules run on.
     #[serde(default)]
     pub utc_offset: Option<i32>,
+    /// The time zone of that clock, when the host reports a name.
+    #[serde(default)]
+    pub time_zone: Option<String>,
+}
+
+impl Status {
+    pub fn rule_clock(&self) -> schedule::RuleClock {
+        schedule::RuleClock {
+            utc_offset: self.utc_offset,
+            time_zone: self.time_zone.clone(),
+        }
+    }
 }
 
 pub type Step<'a> = &'a (dyn Fn(&str) + Sync);
@@ -383,6 +395,7 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
                 browser: (crate::context::current().is_some() && crate::browser::supported())
                     .then(crate::browser::info),
                 utc_offset: Some(schedule::local_offset()),
+                time_zone: container::time_zone(),
             })
         }
         Request::Files { slug } => to(bots::files(&slug)),

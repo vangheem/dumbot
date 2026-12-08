@@ -14,9 +14,7 @@ use dumbot::opencode::{self, Entry, Queued, Snapshot};
 use dumbot::remote::{self, Server};
 use dumbot::schedule;
 use dumbot::store::{ModelRef, Store};
-use rune::{
-    AppSpec, Cx, El, Key, KeyEvent, Link, ScrollSpec, TextEdit, Tx, Waker, col, el, row, text,
-};
+use rune::{AppSpec, Cx, El, Key, KeyEvent, Link, ScrollSpec, TextEdit, Tx, Waker, col, el, row};
 #[cfg(target_os = "ios")]
 mod ios;
 
@@ -418,6 +416,7 @@ impl App {
 
     fn disconnect(&mut self) {
         self.backend = None;
+        schedule::set_rule_clock(None);
         self.models.clear();
         self.picker = None;
         self.store.remote = None;
@@ -929,6 +928,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 s.status_inflight = false;
                 match res {
                     Ok(st) => {
+                        schedule::set_rule_clock(Some(st.rule_clock()));
                         s.server_error = None;
                         s.loaded = true;
                         if st.bots != s.bots {
@@ -942,7 +942,6 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                         s.browser = st.browser;
                         s.states = st.states;
                         s.default_model = st.default_model;
-                        schedule::set_rule_offset(st.utc_offset);
                         if let Some(slug) = s.selected()
                             && !s.bots.contains_key(slug)
                         {
@@ -1106,6 +1105,12 @@ fn scroller(child: El) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(child)
+}
+
+fn text(content: impl Into<String>) -> El {
+    rune::text(content)
+        .selectable(true)
+        .selection_style(rune::SelectionStyle::chromium())
 }
 
 fn muted(k: &Kit, t: impl Into<String>) -> El {
@@ -1705,13 +1710,12 @@ fn schedule_tab(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
     }
     for (i, item) in items.into_iter().enumerate() {
         let (kind, at, note) = schedule::item(bot, item, now);
-        let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(text(kind).font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text(at).font(k.ty.small).color(k.c.text_faint)),
-        );
+        let mut info = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(kind).font(k.ty.ui_medium).color(k.c.text_base).wrap())
+            .child(text(at).font(k.ty.small).color(k.c.text_faint).wrap());
         if let Some(n) = note {
             info = info.child(text(n).font(k.ty.small).color(k.c.text_muted).wrap());
         }
@@ -2388,7 +2392,14 @@ fn wakeup_form(s: &App, k: &Kit) -> El {
                         .child(preset("Every day", [true; 7])),
                 )
                 .child(label("Time"))
-                .child(time);
+                .child(time)
+                .child(muted(
+                    k,
+                    format!(
+                        "Enter days and times in {}. Listed times are local at the next wake-up.",
+                        schedule::rule_input_zone()
+                    ),
+                ));
         }
         _ => {
             let n = TextInput::new(&f.every)

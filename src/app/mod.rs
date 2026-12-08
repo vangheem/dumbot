@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use rune::{
-    AppSpec, Chrome, Cx, El, KeyEvent, ScrollSpec, TextEdit, Tx, Waker, col, el, row, text,
-};
+use rune::{AppSpec, Chrome, Cx, El, KeyEvent, ScrollSpec, TextEdit, Tx, Waker, col, el, row};
 use rune_kit::shell::{
     self, PaneState, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, Toolbar,
 };
@@ -1382,7 +1380,7 @@ impl App {
 
     fn disconnect(&mut self) {
         self.connect = None;
-        schedule::set_rule_offset(None);
+        schedule::set_rule_clock(None);
         self.store.remote = None;
         self.save();
         self.switch_backend(Backend::Local);
@@ -1612,6 +1610,9 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                         }
                     };
                     s.server_error = None;
+                    if s.backend.is_remote() {
+                        schedule::set_rule_clock(Some(st.rule_clock()));
+                    }
                     s.containers = st.states;
                     s.active = st.active;
                     if s.backend.is_remote() {
@@ -1619,7 +1620,6 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                         s.apply_bots(st.bots);
                         s.server_starting = st.starting;
                         s.default_model = st.default_model;
-                        schedule::set_rule_offset(st.utc_offset);
                         s.set_server_browser(st.browser);
                         if s.selected.is_none()
                             && let Some(slug) = s.bots.keys().next().cloned()
@@ -1802,6 +1802,12 @@ fn copy_button(k: &Kit, text: String) -> El {
     small("Copy", ButtonVariant::Ghost)
         .on_press_tx(move |_: &mut App, tx| tx.copy(text.clone()))
         .build(k)
+}
+
+fn text(content: impl Into<String>) -> El {
+    rune::text(content)
+        .selectable(true)
+        .selection_style(rune::SelectionStyle::chromium())
 }
 
 fn small(label: &str, v: ButtonVariant) -> Button {
@@ -2245,13 +2251,12 @@ fn schedule_pane(s: &App, k: &Kit, layer: &mut Vec<El>, bot: &Bot) -> El {
     }
     for (i, item) in items.into_iter().enumerate() {
         let (kind, at, note) = schedule::item(bot, item, now);
-        let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(text(kind).font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text(at).font(k.ty.small).color(k.c.text_faint)),
-        );
+        let mut info = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(kind).font(k.ty.ui_medium).color(k.c.text_base).wrap())
+            .child(text(at).font(k.ty.small).color(k.c.text_faint).wrap());
         if let Some(n) = note {
             info = info.child(text(n).font(k.ty.small).color(k.c.text_muted).wrap());
         }
@@ -2360,7 +2365,16 @@ fn schedule_pane(s: &App, k: &Kit, layer: &mut Vec<El>, bot: &Bot) -> El {
             form = form
                 .child(field("Days", toggles))
                 .child(field("", presets))
-                .child(field("Time", time));
+                .child(field("Time", time))
+                .child(
+                    text(format!(
+                        "Enter days and times in {}. Listed times are local at the next wake-up.",
+                        schedule::rule_input_zone()
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+                );
         }
         _ => {
             let n = TextInput::new(&f.every)

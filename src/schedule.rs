@@ -7,6 +7,7 @@ use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Tim
 use crate::bots::{Bot, Rule};
 
 const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+const SCHEDULE_TIME_FORMAT: &str = "%H:%M (UTC%:z)";
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Schedule {
@@ -186,13 +187,16 @@ pub fn next(bot: &Bot, now: i64) -> Option<i64> {
         .min()
 }
 
-/// The UTC offset, in seconds, of the machine whose clock weekly rules run on, when that's a
-/// server rather than this machine (`set_rule_offset`).
-static RULE_OFFSET: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+/// The server's clock for weekly rules. With no server, rules use the local clock.
+pub struct RuleClock {
+    pub utc_offset: Option<i32>,
+    pub time_zone: Option<String>,
+}
 
-/// Weekly rules run on the server's clock: the app shows their times in its timezone.
-pub fn set_rule_offset(secs: Option<i32>) {
-    *RULE_OFFSET.lock().unwrap_or_else(|e| e.into_inner()) = secs;
+static RULE_CLOCK: std::sync::Mutex<Option<RuleClock>> = std::sync::Mutex::new(None);
+
+pub fn set_rule_clock(clock: Option<RuleClock>) {
+    *RULE_CLOCK.lock().unwrap_or_else(|e| e.into_inner()) = clock;
 }
 
 /// This machine's UTC offset now, in seconds.
@@ -202,13 +206,28 @@ pub fn local_offset() -> i32 {
 
 /// A rule's first time after `after`.
 fn rule_next(r: &Rule, after: i64) -> Option<i64> {
-    match *RULE_OFFSET.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some(secs) => rule_next_in(r, after, &chrono::FixedOffset::east_opt(secs)?),
-        None => rule_next_in(r, after, &Local),
-    }
+    Some(rule_occurrence(r, after)?.0)
 }
 
-fn rule_next_in<Tz: TimeZone>(r: &Rule, after: i64, tz: &Tz) -> Option<i64> {
+/// The next wake-up and its weekday on the clock the rule runs on.
+fn rule_occurrence(r: &Rule, after: i64) -> Option<(i64, u8)> {
+    let clock = RULE_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(clock) = clock.as_ref() {
+        if let Some(tz) = clock
+            .time_zone
+            .as_ref()
+            .and_then(|name| name.parse::<chrono_tz::Tz>().ok())
+        {
+            return rule_next_in(r, after, &tz);
+        }
+        if let Some(tz) = clock.utc_offset.and_then(chrono::FixedOffset::east_opt) {
+            return rule_next_in(r, after, &tz);
+        }
+    }
+    rule_next_in(r, after, &Local)
+}
+
+fn rule_next_in<Tz: TimeZone>(r: &Rule, after: i64, tz: &Tz) -> Option<(i64, u8)> {
     let time = NaiveTime::parse_from_str(&r.time, "%H:%M").ok()?;
     let start = tz.timestamp_opt(after, 0).single()?.date_naive();
     (0..=7)
@@ -218,8 +237,8 @@ fn rule_next_in<Tz: TimeZone>(r: &Rule, after: i64, tz: &Tz) -> Option<i64> {
                 .contains(&(day.weekday().num_days_from_monday() as u8))
         })
         .filter_map(|day| tz.from_local_datetime(&day.and_time(time)).earliest())
-        .map(|t| t.timestamp())
-        .find(|t| *t > after)
+        .find(|t| t.timestamp() > after)
+        .map(|t| (t.timestamp(), t.weekday().num_days_from_monday() as u8))
 }
 
 /// Records a scheduled wake-up at `now`, returning the notes of what fired: rules move on to
@@ -287,7 +306,7 @@ pub fn remove(bot: &mut Bot, item: Item) {
 /// An item's kind, when it next fires, and its note.
 pub fn item(bot: &Bot, item: Item, now: i64) -> (String, String, Option<String>) {
     let after = bot.last_wake.unwrap_or(now);
-    let at = |t: Option<i64>| t.map_or(String::new(), |t| when(t, now));
+    let at = |t: Option<i64>| t.map_or(String::new(), |t| schedule_when(t, now));
     match item {
         Item::Once => ("Once".into(), at(bot.next_run), bot.note.clone()),
         Item::Every => (
@@ -296,11 +315,14 @@ pub fn item(bot: &Bot, item: Item, now: i64) -> (String, String, Option<String>)
             bot.every_note.clone(),
         ),
         Item::Rule(i) => match bot.rules.get(i) {
-            Some(r) => (
-                format!("Weekly · {}", rule(r)),
-                format!("next {}", at(rule_next(r, after))),
-                r.note.clone(),
-            ),
+            Some(r) => {
+                let occurrence = rule_occurrence(r, after);
+                (
+                    format!("Weekly · {}", local_rule(r, occurrence)),
+                    format!("next {}", at(occurrence.map(|(t, _)| t))),
+                    r.note.clone(),
+                )
+            }
             None => Default::default(),
         },
     }
@@ -320,7 +342,11 @@ pub fn details(bot: &Bot, now: i64) -> Vec<String> {
 
 /// `Wed, Thu 19:00`, `Weekdays 08:30`, `Daily 07:00`.
 pub fn rule(r: &Rule) -> String {
-    let days = match r.days.as_slice() {
+    format!("{} {}", rule_days(&r.days), r.time)
+}
+
+fn rule_days(days: &[u8]) -> String {
+    match days {
         [0, 1, 2, 3, 4, 5, 6] => "Daily".to_string(),
         [0, 1, 2, 3, 4] => "Weekdays".to_string(),
         [5, 6] => "Weekends".to_string(),
@@ -334,8 +360,53 @@ pub fn rule(r: &Rule) -> String {
             })
             .collect::<Vec<_>>()
             .join(", "),
-    };
-    format!("{days} {}", r.time)
+    }
+}
+
+/// The weekly pattern as it looks in the device's time zone at its next wake-up.
+fn local_rule(r: &Rule, occurrence: Option<(i64, u8)>) -> String {
+    occurrence
+        .and_then(|(t, day)| Some((Local.timestamp_opt(t, 0).single()?, day)))
+        .map_or_else(
+            || format!("{} ({})", rule(r), rule_input_zone()),
+            |(at, day)| {
+                format!(
+                    "{} {}",
+                    local_rule_days(&r.days, day, at.weekday()),
+                    at.format(SCHEDULE_TIME_FORMAT)
+                )
+            },
+        )
+}
+
+fn local_rule_days(days: &[u8], source: u8, local: chrono::Weekday) -> String {
+    let shift = local.num_days_from_monday() as u8 + 7 - source;
+    let mut days: Vec<_> = days
+        .iter()
+        .filter(|&&d| d < 7)
+        .map(|d| (d + shift) % 7)
+        .collect();
+    days.sort_unstable();
+    rule_days(&days)
+}
+
+/// The clock used when entering a weekly rule.
+pub fn rule_input_zone() -> String {
+    let clock = RULE_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    match clock.as_ref() {
+        Some(clock) => match &clock.time_zone {
+            Some(name) => format!("{name}, server time"),
+            None => clock
+                .utc_offset
+                .and_then(chrono::FixedOffset::east_opt)
+                .map_or_else(
+                    || "server time".into(),
+                    |offset| format!("server time, currently UTC{offset}"),
+                ),
+        },
+        None => crate::container::time_zone()
+            .map_or_else(|| "local time".into(), |name| format!("{name}, local time")),
+    }
 }
 
 /// `HH:MM` local time `days` days from today, in Unix seconds.
@@ -363,6 +434,14 @@ pub fn day_label(days: i64, now: i64) -> String {
 
 /// `Today 14:30`, `Tomorrow 09:00`, `Mon Dec 1 09:00`.
 pub fn when(t: i64, now: i64) -> String {
+    format_when(t, now, "%H:%M")
+}
+
+fn schedule_when(t: i64, now: i64) -> String {
+    format_when(t, now, SCHEDULE_TIME_FORMAT)
+}
+
+fn format_when(t: i64, now: i64, time_format: &str) -> String {
     let (Some(at), Some(today)) = (
         Local.timestamp_opt(t, 0).single(),
         Local.timestamp_opt(now, 0).single(),
@@ -370,12 +449,12 @@ pub fn when(t: i64, now: i64) -> String {
         return String::new();
     };
     let days = (at.date_naive() - today.date_naive()).num_days();
-    let time = at.format("%H:%M");
+    let time = at.format(time_format);
     match days {
         0 => format!("Today {time}"),
         1 => format!("Tomorrow {time}"),
         -1 => format!("Yesterday {time}"),
-        _ => at.format("%a %b %-d %H:%M").to_string(),
+        _ => format!("{} {time}", at.format("%a %b %-d")),
     }
 }
 
@@ -394,28 +473,29 @@ pub fn span(secs: i64) -> String {
     }
 }
 
-/// When the bot wakes next: `Next: Today 14:30`, `Due now`, `Not scheduled`.
+/// When the bot wakes next: `Next: Today 14:30 (UTC-05:00)`, `Due now`, or `Not scheduled`.
 pub fn next_line(bot: &Bot, now: i64) -> String {
     match next(bot, now) {
         None => "Not scheduled".into(),
         Some(t) if t <= now => "Due now".into(),
-        Some(t) => format!("Next: {}", when(t, now)),
+        Some(t) => format!("Next: {}", schedule_when(t, now)),
     }
 }
 
-/// A bot's whole schedule: `Next: Today 14:30 · every 2h · Wed, Thu 19:00`.
+/// A bot's whole schedule, with zones on wake-up times and weekly rules.
 pub fn describe(bot: &Bot, now: i64) -> String {
     let mut out = next_line(bot, now);
     if let Some(t) = bot.next_run
         && Some(t) != next(bot, now)
     {
-        out.push_str(&format!(" · once {}", when(t, now)));
+        out.push_str(&format!(" · once {}", schedule_when(t, now)));
     }
     if let Some(e) = bot.every {
         out.push_str(&format!(" · every {}", span(e)));
     }
     for r in &bot.rules {
-        out.push_str(&format!(" · {}", rule(r)));
+        let occurrence = rule_occurrence(r, bot.last_wake.unwrap_or(now));
+        out.push_str(&format!(" · {}", local_rule(r, occurrence)));
     }
     out
 }
@@ -446,6 +526,52 @@ mod tests {
         assert_eq!(rule(&rules[0]), "Wed, Thu 19:00");
         assert!(parse("on someday at 19:00", now).is_err());
         assert!(parse("on wed at 7pm", now).is_err());
+    }
+
+    #[test]
+    fn schedule_uses_the_local_offset_at_each_wake_up() {
+        let now = Local.with_ymd_and_hms(2026, 1, 2, 12, 0, 0).unwrap();
+        let once = chrono::Utc.with_ymd_and_hms(2026, 7, 2, 12, 0, 0).unwrap();
+        let every_next = now + Duration::hours(1);
+        let bot = Bot {
+            next_run: Some(once.timestamp()),
+            every: Some(3600),
+            every_next: Some(every_next.timestamp()),
+            ..Bot::default()
+        };
+        let summary = describe(&bot, now.timestamp());
+        let interval_time = every_next.with_timezone(&Local).format("%H:%M (UTC%:z)");
+        let once_time = once
+            .with_timezone(&Local)
+            .format("%a %b %-d %H:%M (UTC%:z)");
+        assert_eq!(
+            summary,
+            format!("Next: Today {interval_time} · once {once_time} · every 1h")
+        );
+        assert_eq!(
+            item(&bot, Item::Once, now.timestamp()).1,
+            once_time.to_string()
+        );
+    }
+
+    #[test]
+    fn weekly_schedule_shifts_days_with_the_local_clock() {
+        let rule = Rule {
+            days: vec![0, 2],
+            time: "02:00".into(),
+            note: None,
+        };
+        let after = chrono::Utc.with_ymd_and_hms(2026, 1, 4, 12, 0, 0).unwrap();
+        let (time, weekday) = rule_next_in(&rule, after.timestamp(), &chrono_tz::UTC).unwrap();
+        let local = chrono_tz::America::New_York.timestamp_opt(time, 0).unwrap();
+        assert_eq!(
+            local_rule_days(&rule.days, weekday, local.weekday()),
+            "Tue, Sun"
+        );
+        assert_eq!(
+            local.format(SCHEDULE_TIME_FORMAT).to_string(),
+            "21:00 (UTC-05:00)"
+        );
     }
 
     /// Wed/Thu evenings plus weekend mornings: wakes at each in turn, and a time missed while
