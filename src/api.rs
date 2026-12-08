@@ -300,7 +300,7 @@ pub fn active(states: &HashMap<String, String>) -> HashSet<String> {
     active
 }
 
-/// The opencode a bot's runs are in: its container (resumed if paused), or for runs from
+/// The opencode a bot's runs are in: its container (woken if needed), or for runs from
 /// before bots ran in containers, this computer's opencode service.
 fn bot_client(slug: &str) -> Result<Client> {
     touch(slug);
@@ -310,6 +310,7 @@ fn bot_client(slug: &str) -> Result<Client> {
             container::resume(slug)?;
             container::client(slug)
         }
+        Some("created" | "exited") => container::start_existing(slug),
         Some(_) => container::client(slug),
     }
 }
@@ -320,9 +321,20 @@ fn bot_client(slug: &str) -> Result<Client> {
 /// finished run and nothing at all once caught up. A run too recent to have started
 /// working yet is left for the next sweep; one whose session can't be read anymore (a run
 /// from before bots had containers) is recorded empty, which stops it being tried again.
-pub fn record_usage(bots: &mut BTreeMap<String, Bot>, active: &HashSet<String>) {
+pub fn record_usage(
+    bots: &mut BTreeMap<String, Bot>,
+    states: &HashMap<String, String>,
+    active: &HashSet<String>,
+) {
     let now = bots::now();
     for (slug, b) in bots.iter_mut() {
+        // Leave stopped containers alone until their bot runs or someone opens a run.
+        if matches!(
+            states.get(slug).map(String::as_str),
+            Some("created" | "exited")
+        ) {
+            continue;
+        }
         let mut found = Vec::new();
         for r in b.runs.iter().rev() {
             if r.usage.is_some() {
@@ -361,7 +373,7 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
             let states = container::states().unwrap_or_default();
             let active = active(&states);
             let mut bots = bots::list();
-            record_usage(&mut bots, &active);
+            record_usage(&mut bots, &states, &active);
             to(Status {
                 bots,
                 states,

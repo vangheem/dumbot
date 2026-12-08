@@ -945,12 +945,27 @@ fn ensure_inner(slug: &str, bot: &Bot, step: Step) -> Result<Client> {
         }
     }
     step("Waiting for opencode in the container");
+    let c = wait_for_opencode(slug)?;
+    step("Copying your opencode logins");
+    sync_credentials(&c, bot)?;
+    Ok(c)
+}
+
+/// Starts a stopped container so its saved sessions can be read.
+pub fn start_existing(slug: &str) -> Result<Client> {
+    forget_client(slug);
+    docker(&["start", &name(slug)])?;
+    wait_for_opencode(slug)
+}
+
+fn wait_for_opencode(slug: &str) -> Result<Client> {
+    let name = name(slug);
     let started = Instant::now();
-    let c = loop {
+    loop {
         if let Ok(c) = client(slug)
             && c.healthy()
         {
-            break c;
+            return Ok(c);
         }
         forget_client(slug);
         let status = docker(&["inspect", "--format", "{{.State.Status}}", &name])?;
@@ -961,10 +976,7 @@ fn ensure_inner(slug: &str, bot: &Bot, step: Step) -> Result<Client> {
             ));
         }
         std::thread::sleep(Duration::from_millis(200));
-    };
-    step("Copying your opencode logins");
-    sync_credentials(&c, bot)?;
-    Ok(c)
+    }
 }
 
 /// Copies the host's opencode logins into the container: every model provider's, and those

@@ -69,13 +69,23 @@ pub(super) fn agent_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .key("usage"),
         );
     }
-    if let Some(e) = s.chat_error.as_ref().filter(|_| snap.is_none()) {
+    let error = s
+        .chat_error
+        .as_ref()
+        .filter(|(failed, _)| snap.is_none() && id.as_ref() == Some(failed));
+    if let Some((_, e)) = error {
+        let message = format!("Can't read this run: {e}");
         transcript = transcript.child(
-            text(format!("Can't read this run: {e}"))
-                .font(k.ty.small)
-                .color(k.c.danger.fg)
-                .wrap()
-                .selectable(true),
+            col()
+                .gap(4.0)
+                .child(
+                    text(message.clone())
+                        .font(k.ty.small)
+                        .color(k.c.danger.fg)
+                        .wrap()
+                        .selectable(true),
+                )
+                .child(copy_button(k, message)),
         );
     }
     if let Some(slug) = &s.selected
@@ -93,7 +103,8 @@ pub(super) fn agent_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                     .wrap(),
             );
         }
-        None => transcript = transcript.child(Spinner::new().build(k)),
+        None if error.is_none() => transcript = transcript.child(Spinner::new().build(k)),
+        None => {}
         Some(snap) => {
             for (i, e) in snap.entries.iter().enumerate() {
                 let e = match e {

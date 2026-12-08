@@ -202,7 +202,7 @@ struct App {
     show_issues: bool,
     sandbox_edit: Option<SandboxEdit>,
     /// Why the shown run can't be read.
-    chat_error: Option<String>,
+    chat_error: Option<(String, String)>,
     /// The app clock at the last poll, for elapsed times in views.
     clock: f64,
     sidebar: PaneState,
@@ -1687,7 +1687,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                         running
                     }
                     Err(e) => {
-                        s.chat_error = Some(format!("{e:#}"));
+                        s.chat_error = Some((id, format!("{e:#}")));
                         false
                     }
                 };

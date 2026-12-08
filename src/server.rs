@@ -253,7 +253,7 @@ fn tick(last_busy: &mut HashMap<String, Instant>) -> Result<()> {
     let starting = api::starting();
     let now = bots::now();
     let mut bots = bots::list();
-    api::record_usage(&mut bots, &active);
+    api::record_usage(&mut bots, &states, &active);
     for (slug, b) in bots {
         let working = b.runs.iter().any(|r| active.contains(&r.session));
         let latest_working = b.last_session().is_some_and(|id| active.contains(id));
