@@ -74,9 +74,9 @@ with every app, then the Homebrew tap). Assets: the macOS universal app, the Lin
 app, the Linux CLI (x86_64 and aarch64, which bots' containers download to match the app's
 version), the Android APK and the iOS builds.
 
-If a tag build fails for want of a hosted runner, `release-retry.yml` re-runs it every half
-hour — once, and only a version nothing newer has superseded — so the version isn't burned
-(v0.6.3 and v0.6.4 were).
+If GitHub can't assign a hosted runner, `release-retry.yml` retries the failed jobs up to
+twice, as soon as the release run finishes or on the half-hour schedule. It skips versions
+superseded by a published release. Tag releases require every platform archive and checksum.
 
 To release, run the "Release new version" workflow (`bump-version.yml`), or by hand: bump
 `version` in `Cargo.toml` and the `dumbot` entry in `Cargo.lock` and `mobile/Cargo.lock`,

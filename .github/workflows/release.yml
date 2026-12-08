@@ -166,9 +166,8 @@ jobs:
   publish:
     name: Publish
     needs: [macos, linux, linux-cli, android, ios]
-    # The macOS and iOS jobs are skipped on main, which by itself would skip this job too;
-    # publish whenever nothing failed, whatever was skipped.
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    # The Apple jobs are only optional for the rolling build on main.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (github.ref == 'refs/heads/main' || !contains(needs.*.result, 'skipped')) }}
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
@@ -181,6 +180,31 @@ jobs:
       - name: Tagged release
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
+          # A hosted runner can be cancelled before starting, even if this job is scheduled.
+          for asset in dumbot-macos-universal.tar.gz dumbot-ios.ipa dumbot-ios-simulator.app.zip \
+                       dumbot-linux-x86_64.tar.gz dumbot-cli-linux-x86_64.tar.gz \
+                       dumbot-cli-linux-aarch64.tar.gz dumbot-android.apk; do
+            if [[ ! -s "dist/$asset" || ! -s "dist/$asset.sha256" ]]; then
+              echo "::error::Missing release asset or checksum: $asset"
+              exit 1
+            fi
+          done
+          if release=$(gh release view "$GITHUB_REF_NAME" --json assets,isDraft 2>/dev/null); then
+            published=$(jq -r '.assets[].name' <<< "$release")
+            missing=()
+            for path in dist/*; do
+              if ! grep -Fxq "${path##*/}" <<< "$published"; then
+                missing+=("$path")
+              fi
+            done
+            if (( ${#missing[@]} )); then
+              gh release upload "$GITHUB_REF_NAME" "${missing[@]}"
+            fi
+            if [[ $(jq -r '.isDraft' <<< "$release") == true ]]; then
+              gh release edit "$GITHUB_REF_NAME" --draft=false
+            fi
+            exit 0
+          fi
           logo="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/assets/logo.png"
           header="<img src=\"$logo\" width=\"96\" alt=\"dumBot\">"$'\n\n'"Install or upgrade with \`brew install vangheem/tap/dumbot\` (or \`brew upgrade dumbot\`)."
           gh release create "$GITHUB_REF_NAME" dist/* --title "dumBot $GITHUB_REF_NAME" --notes "$header" --generate-notes --verify-tag

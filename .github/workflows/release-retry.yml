@@ -1,28 +1,33 @@
 name: Release retry
 
-# GitHub sometimes can't provide a hosted runner when a release is cut — "The job was not
-# acquired by Runner of type hosted even after multiple attempts" — and the tag build fails
-# without a release, burning the version (v0.6.3 and v0.6.4 both went that way). Every half
-# hour, a failed release build gets one more try: only a tag run, only once, only from the
-# last day, and only a version nothing newer has already superseded.
+# Retry a release when GitHub couldn't assign a hosted runner. The schedule catches retries
+# that don't trigger a workflow_run event. Only recent tags get up to two retries.
 on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   schedule:
     - cron: "13,43 * * * *"
   workflow_dispatch:
 
 permissions:
   actions: write
+  checks: read
   contents: read
+
+concurrency: release-retry
 
 jobs:
   retry:
     name: Re-run failed release builds
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'failure' && startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ubuntu-24.04
     steps:
       - name: Re-run the failed jobs of releases GitHub couldn't find a runner for
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '
             [.[] | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
@@ -32,21 +37,29 @@ jobs:
             .workflow_runs[]
             | select(.name == "Release" and .conclusion == "failure")
             | select((.head_branch // "") | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
-            | select(.run_attempt <= 1)
+            | select(.run_attempt < 3)
             | select((now - (.created_at | fromdateiso8601)) < 86400)
-            | "\(.id) \(.head_branch)"')
+            | "\(.id) \(.head_branch) \(.run_attempt)"')
           if [ -z "$runs" ]; then
             echo "No failed release builds to retry."
             exit 0
           fi
-          printf '%s\n' "$runs" | while read -r id tag; do
-            case "$tag" in v*) ;; *) continue ;; esac
+          while read -r id tag attempt; do
             newer=$(jq -n --arg a "${tag#v}" --arg b "$latest" \
               '($a | split(".") | map(tonumber)) >= ($b | split(".") | map(tonumber))')
-            if [ "$newer" = true ]; then
-              echo "Re-running the failed jobs of run $id ($tag)"
-              gh run rerun "$id" --failed || true
-            else
+            if [ "$newer" != true ]; then
               echo "Not retrying run $id ($tag): v$latest is already published."
+              continue
             fi
-          done
+            jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/attempts/$attempt/jobs" --jq '
+              .jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .id')
+            for job in $jobs; do
+              runner_unavailable=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations" --jq '
+                any(.[]; .message | contains("The job was not acquired by Runner of type hosted"))')
+              if [ "$runner_unavailable" = true ]; then
+                echo "Re-running the failed jobs of run $id ($tag), attempt $((attempt + 1))"
+                gh run rerun "$id" --failed
+                break
+              fi
+            done
+          done <<< "$runs"
