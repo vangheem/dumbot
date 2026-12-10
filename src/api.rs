@@ -102,6 +102,8 @@ pub enum Request {
         files: Vec<(String, String)>,
         env: BTreeMap<String, String>,
     },
+    /// A short-lived token to open the server browser's viewer.
+    BrowserViewToken,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,7 +212,8 @@ impl Backend {
                     | Request::InstalledMcp { .. }
                     | Request::Snapshot { .. }
                     | Request::Models
-                    | Request::Doctor => (Duration::from_secs(60), Resend::Yes),
+                    | Request::Doctor
+                    | Request::BrowserViewToken => (Duration::from_secs(60), Resend::Yes),
                     _ => (Duration::from_secs(60), Resend::No),
                 };
                 match server.call(&serde_json::to_value(&req)?, timeout, resend, step)? {
@@ -550,6 +553,7 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
             }
             ok(Value::Null)
         }
+        Request::BrowserViewToken => to(crate::view::mint_token()?),
     }
 }
 

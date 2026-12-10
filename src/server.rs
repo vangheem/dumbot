@@ -143,6 +143,10 @@ fn serve(listen: &str) -> Result<()> {
 }
 
 fn connection(tcp: TcpStream, cfg: Arc<rustls::ServerConfig>) -> Result<()> {
+    // Plain HTTP for `/view/...` (the server browser's viewer), authenticated by a token/cookie.
+    if crate::view::is_view_request(&tcp)? {
+        return crate::view::handle_http(tcp);
+    }
     // Straight from the app, or through a proxy as a WebSocket (see `transport`).
     let tcp = Sock::accept(tcp)?;
     let peer = tcp.peer();
@@ -160,11 +164,7 @@ fn connection(tcp: TcpStream, cfg: Arc<rustls::ServerConfig>) -> Result<()> {
         .and_then(|c| c.first())
         .map(|c| remote::fingerprint(c))
         .ok_or_else(|| anyhow!("no client certificate"))?;
-    let (req, leftover) = {
-        let mut r = BufReader::new(&mut tls);
-        let req: Value = remote::read_request(&mut r)?;
-        (req, r.buffer().to_vec())
-    };
+    let req: Value = remote::read_request(&mut BufReader::new(&mut tls))?;
     if !Clients::load().is_approved(&fp) {
         if req["op"] == "hello" {
             Clients::request(&fp, req["name"].as_str().unwrap_or_default())?;
@@ -174,9 +174,6 @@ fn connection(tcp: TcpStream, cfg: Arc<rustls::ServerConfig>) -> Result<()> {
         }
         remote::write_line(&mut tls, &json!({ "unpaired": true }))?;
         return finish(&mut tls);
-    }
-    if req["op"] == "browser_view" {
-        return crate::view::serve(tls, leftover);
     }
     let res = serde_json::from_value::<Request>(req)
         .map_err(|e| anyhow!("unknown request (is the app a different version?): {e}"));

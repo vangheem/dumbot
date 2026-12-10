@@ -1285,18 +1285,23 @@ impl App {
     }
 
     /// Opens the server browser's viewer in the user's browser.
-    fn open_server_browser(&mut self, tx: &mut Tx) {
+    fn open_server_browser(&mut self) {
         let Backend::Remote(server) = &self.backend else {
             return;
         };
-        match crate::view::local_port(server) {
-            Ok(port) => {
-                if let Err(e) = tx.open_url(&crate::view::url(port)) {
-                    self.notify(format!("Couldn't open the server browser: {e:?}"), true);
+        let backend = self.backend.clone();
+        let addr = server.addr.clone();
+        self.bg(
+            move || backend.call::<String>(Request::BrowserViewToken),
+            move |s, res, tx| match res {
+                Ok(token) => {
+                    if let Err(e) = tx.open_url(&crate::view::url(&addr, &token)) {
+                        s.notify(format!("Couldn't open the server browser: {e:?}"), true);
+                    }
                 }
-            }
-            Err(e) => self.notify(format!("Couldn't reach the server browser: {e:#}"), true),
-        }
+                Err(e) => s.notify(format!("Couldn't reach the server browser: {e:#}"), true),
+            },
+        );
     }
 
     fn open_connect(&mut self) {
@@ -1868,7 +1873,7 @@ fn server_browser_row(s: &App, k: &Kit) -> El {
     if !b.handoffs.is_empty() {
         row = row.icon(&rune_kit::glyphs::SPARKLE);
     }
-    row.on_select(|s: &mut App, tx: &mut Tx| s.open_server_browser(tx))
+    row.on_select(|s: &mut App, _: &mut Tx| s.open_server_browser())
         .build(k)
         .key("server-browser")
 }

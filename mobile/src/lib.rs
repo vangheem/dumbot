@@ -699,20 +699,25 @@ impl App {
         });
     }
 
-    /// Opens the server browser (for a bot's sign-in or 2FA) in the phone's browser, through
-    /// a port on this phone's loopback carried over the paired connection.
-    fn open_server_browser(&mut self, tx: &mut Tx) {
+    /// Opens the server browser (for a bot's sign-in or 2FA) in the phone's browser, using a
+    /// short-lived token minted by the server.
+    fn open_server_browser(&mut self) {
         let Some(Backend::Remote(server)) = &self.backend else {
             return;
         };
-        match dumbot::view::local_port(server) {
-            Ok(port) => {
-                if let Err(e) = tx.open_url(&dumbot::view::url(port)) {
-                    self.notify(format!("Couldn't open the server browser: {e:?}"), true);
+        let backend = self.backend.clone().unwrap();
+        let addr = server.addr.clone();
+        self.bg(
+            move || backend.call::<String>(Request::BrowserViewToken),
+            move |s, res, tx| match res {
+                Ok(token) => {
+                    if let Err(e) = tx.open_url(&dumbot::view::url(&addr, &token)) {
+                        s.notify(format!("Couldn't open the server browser: {e:?}"), true);
+                    }
                 }
-            }
-            Err(e) => self.notify(format!("Couldn't reach the server browser: {e:#}"), true),
-        }
+                Err(e) => s.notify(format!("Couldn't reach the server browser: {e:#}"), true),
+            },
+        );
     }
 }
 
@@ -1243,7 +1248,7 @@ fn bots_screen(s: &App, k: &Kit) -> El {
                 )
                 .child(
                     small("Open server browser", ButtonVariant::Contrast)
-                        .on_press_tx(|s: &mut App, tx| s.open_server_browser(tx))
+                        .on_press(|s: &mut App| s.open_server_browser())
                         .build(k),
                 ),
         );

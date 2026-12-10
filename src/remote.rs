@@ -451,15 +451,6 @@ impl Server {
         Ok((BufReader::new(tls), fp))
     }
 
-    /// A connection that sent `request`, for requests that keep it open (see `tunnel`).
-    pub fn open(
-        &self,
-        request: &Value,
-        timeout: Duration,
-    ) -> Result<BufReader<rustls::StreamOwned<rustls::ClientConnection, Sock>>> {
-        Ok(self.connect(request, timeout)?.0)
-    }
-
     /// A call that fails is tried again, spread over about seven seconds, before the app
     /// hears about it: a server that was restarting (an update), or a tunnel connection
     /// that had dropped, is usually back by then. A failure before the request is sent
