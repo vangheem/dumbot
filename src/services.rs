@@ -8,11 +8,17 @@
 //! a request comes and nothing listens on its port (the container was recreated, or the
 //! service died), dumBot starts it, resuming or starting the container first. Its output goes
 //! to `services/<name>.log` in the bot's folder.
+//!
+//! Every docker call on the way is bounded, so a request whose service can't be reached
+//! fails with a 502 saying why instead of hanging forever; and while a proxied connection is
+//! open its bot's container is kept up, so a quiet one (a page's WebSocket) isn't paused
+//! under it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -121,7 +127,11 @@ pub fn cli(args: &[String]) -> Result<()> {
 }
 
 static SERVED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
-static STARTING: Mutex<()> = Mutex::new(());
+/// The last start attempt of each service, by `slug:port`.
+static STARTED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+/// How long a start attempt gets before the next request may try again.
+const START_WINDOW: Duration = Duration::from_secs(20);
 
 /// Whether one of the bot's services was used within `within`, so its container stays up.
 pub fn served(slug: &str, within: Duration) -> bool {
@@ -141,17 +151,33 @@ fn mark(slug: &str) {
         .insert(slug.into(), Instant::now());
 }
 
-/// Gets the container up and the service listening, starting it if it isn't.
+/// Whether this is the first start attempt of the service within the window, recording the
+/// attempt either way: concurrent requests wait for the one start instead of piling on
+/// duplicate ones.
+fn first_start(slug: &str, port: u16) -> bool {
+    let key = format!("{slug}:{port}");
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    let all = started.get_or_insert_with(HashMap::new);
+    let fresh = all.get(&key).is_some_and(|t| t.elapsed() < START_WINDOW);
+    all.insert(key, Instant::now());
+    !fresh
+}
+
+/// Gets the container up and the service listening, starting it if it isn't. Every docker
+/// call is bounded, so this can fail (and the request gets a 502 saying why) but not hang
+/// forever; and nothing is locked while waiting, so a service that's slow to start delays
+/// only requests to that same service, not another bot's page.
 fn ensure(slug: &str, mount: &str, s: &Service) -> Result<()> {
-    let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     container::wake(slug)?;
     if container::listening(slug, s.port) {
         return Ok(());
     }
     let log = format!("services/{}.log", mount.replace('/', "-"));
-    std::fs::create_dir_all(bots::dir(slug).join("services"))?;
-    container::exec_detached(slug, &format!("{} >> {log} 2>&1", s.command))?;
-    let until = Instant::now() + Duration::from_secs(20);
+    if first_start(slug, s.port) {
+        std::fs::create_dir_all(bots::dir(slug).join("services"))?;
+        container::exec_detached(slug, &format!("{} >> {log} 2>&1", s.command))?;
+    }
+    let until = Instant::now() + START_WINDOW;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(250));
         if container::listening(slug, s.port) {
@@ -217,11 +243,26 @@ pub fn proxy(
     tcp.set_read_timeout(None)?;
     tcp.set_write_timeout(None)?;
     let mut from_client = tcp.try_clone()?;
+    // The connection being open keeps the bot's container in use: a page's WebSocket can sit
+    // quiet past the scheduler's idle pause, so its usage mark is kept fresh while it lives.
+    let live = AtomicBool::new(true);
     std::thread::scope(|sc| {
         sc.spawn(move || {
             let _ = std::io::copy(&mut from_client, &mut stdin);
         });
+        sc.spawn(|| {
+            let mut since = Duration::ZERO;
+            while live.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                since += Duration::from_millis(250);
+                if since >= Duration::from_secs(20) {
+                    since = Duration::ZERO;
+                    mark(slug);
+                }
+            }
+        });
         let _ = std::io::copy(&mut stdout, &mut tcp);
+        live.store(false, Ordering::Relaxed);
         let _ = tcp.shutdown(Shutdown::Both);
     });
     let _ = child.kill();
@@ -233,6 +274,17 @@ pub fn proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At most one start attempt per service within the window: requests arriving while one
+    /// is starting wait for it instead of piling on duplicate starts, and another service
+    /// (another port) still gets its own.
+    #[test]
+    fn starts_once_per_window() {
+        assert!(first_start("gate-test", 1));
+        assert!(!first_start("gate-test", 1));
+        assert!(first_start("gate-test", 2));
+        assert!(first_start("gate-test-other", 1));
+    }
 
     #[test]
     fn finds_longest_mount() {
