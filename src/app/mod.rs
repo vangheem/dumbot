@@ -2179,10 +2179,14 @@ fn main_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             stick_bottom: false,
         })
         .child(
-            col()
-                .w_full()
-                .padding(20.0)
-                .child(Markdown::new(body).selectable(true).build(k)),
+            col().w_full().padding(20.0).child(
+                Markdown::new(body)
+                    .selectable(true)
+                    .on_link_tx(|_s: &mut App, url, tx| {
+                        let _ = tx.open_url(url);
+                    })
+                    .build(k),
+            ),
         );
     let drop_slug = slug.clone();
     let delete = small("Delete bot", ButtonVariant::GhostFaint)

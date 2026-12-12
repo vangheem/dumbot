@@ -115,7 +115,7 @@ pub fn cli(args: &[String]) -> Result<()> {
         format!("artifacts/{folder}")
     };
     std::fs::create_dir_all(crate::artifacts::dir(&slug).join(folder))?;
-    print!("Registered {mount}. Link to it with: ");
+    print!("Registered {mount}, and published its folder: ");
     crate::artifacts::publish(&[slug.clone(), target])?;
     Ok(())
 }

@@ -143,11 +143,13 @@ artifacts/weekly-report/, usually as index.html with its CSS, scripts and images
 linked relatively (`href="style.css"`). Markdown (.md) works too and is shown rendered, but
 prefer HTML. Then get its link and give that to the user:
 
-    dumbot publish {slug} artifacts/weekly-report
+    dumbot publish {slug} artifacts/weekly-report --title "Weekly report"
 
 The link carries a key that opens that folder and everything in it, and nothing else; a file
 path gives a link to that file, opening its folder. Links stay valid, so you can update the
-files in place and the same link shows the new version. Keep one folder per thing you
+files in place and the same link shows the new version. What you publish is listed, with its
+title and link, under "Published" in your Files in the dumBot app; take down something that's
+no longer useful with `dumbot publish {slug} <path> --remove`. Keep one folder per thing you
 publish, and don't put anything there the user shouldn't see.
 
 Link within the folder by relative paths; links that go above the folder you published won't

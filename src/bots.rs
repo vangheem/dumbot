@@ -283,12 +283,16 @@ pub fn delete(slug: &str) -> Result<()> {
 
 /// The bot's markdown files as `(relative path, contents)`: AGENTS.md first, then the rest
 /// by path, including the skills and subagents it wrote under `.opencode/` (but not dumBot's)
-/// and its scripts.
+/// and its scripts. "Published", after AGENTS.md, links to what the bot published.
 pub fn files(slug: &str) -> Vec<(String, String)> {
     let root = dir(slug);
     let mut out = Vec::new();
     collect(&root, &root, &mut out);
     out.sort_by(|a, b| (a.0 != "AGENTS.md", &a.0).cmp(&(b.0 != "AGENTS.md", &b.0)));
+    if let Some(list) = crate::artifacts::published_markdown(slug) {
+        let at = usize::from(out.first().is_some_and(|f| f.0 == "AGENTS.md"));
+        out.insert(at, ("Published".into(), list));
+    }
     if let Some(list) = uploads(&root) {
         out.push((format!("{UPLOADS}/ (uploaded)"), list));
     }

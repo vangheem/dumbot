@@ -1677,7 +1677,14 @@ fn files_tab(s: &App, k: &Kit) -> El {
     let mut body = col().w_full().padding(12.0).gap(12.0).child(names);
     match s.files.iter().find(|f| Some(&f.0) == s.file.as_ref()) {
         Some((_, content)) => {
-            body = body.child(Markdown::new(content.clone()).selectable(true).build(k))
+            body = body.child(
+                Markdown::new(content.clone())
+                    .selectable(true)
+                    .on_link_tx(|_s: &mut App, url, tx| {
+                        let _ = tx.open_url(url);
+                    })
+                    .build(k),
+            )
         }
         None if s.files.is_empty() => {
             body = body.child(match &s.files_error {

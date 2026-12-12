@@ -107,13 +107,89 @@ pub fn runtime(slug: &str) -> Result<Runtime> {
     })
 }
 
-/// `dumbot publish <bot> <path>`: prints a link to a file or folder under the bot's
-/// `artifacts/`, which opens that file's folder (or that folder) and everything in it.
+/// What a bot published, shown to the user (in its Files) with links to open it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Published {
+    /// Under the bot's artifacts, "" for all of them.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+}
+
+fn published_path(slug: &str) -> PathBuf {
+    bots::dir(slug).join("published.json")
+}
+
+pub fn published(slug: &str) -> Vec<Published> {
+    std::fs::read(published_path(slug))
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_published(slug: &str, all: &[Published]) -> Result<()> {
+    std::fs::write(published_path(slug), serde_json::to_vec_pretty(all)?)?;
+    Ok(())
+}
+
+/// The link to `rel` (a file or folder under the bot's artifacts), opening its folder.
+fn link(rt: &Runtime, slug: &str, rel: &str) -> String {
+    let is_dir = dir(slug).join(rel).is_dir();
+    let (folder, target) = if is_dir {
+        let t = if rel.is_empty() {
+            String::new()
+        } else {
+            format!("{rel}/")
+        };
+        (rel, t)
+    } else {
+        (rel.rsplit_once('/').map_or("", |(d, _)| d), rel.to_string())
+    };
+    format!(
+        "{}{PREFIX}{slug}/{}/{}",
+        rt.url,
+        folder_key(&rt.key, folder),
+        encode(&target)
+    )
+}
+
+/// The bot's published artifacts as a markdown list of links, if it has any.
+pub fn published_markdown(slug: &str) -> Option<String> {
+    let rt = runtime(slug).ok()?;
+    let items: Vec<String> = published(slug)
+        .into_iter()
+        .filter(|p| dir(slug).join(&p.path).exists())
+        .map(|p| {
+            let name = if p.title.is_empty() {
+                format!("artifacts/{}", p.path)
+            } else {
+                p.title.clone()
+            };
+            format!("- [{name}]({})", link(&rt, slug, &p.path))
+        })
+        .collect();
+    (!items.is_empty()).then(|| items.join("\n") + "\n")
+}
+
+/// `dumbot publish <bot> <path> [--title TEXT] [--remove]`: lists a file or folder under the
+/// bot's `artifacts/` with the bot's published things (so the user finds it in the app) and
+/// prints its link, which opens that file's folder (or that folder) and everything in it.
 pub fn publish(args: &[String]) -> Result<()> {
-    let [bot, path] = args else {
-        return Err(anyhow!(
-            "usage: dumbot publish <bot> <path under artifacts/>"
-        ));
+    const USAGE: &str =
+        "usage: dumbot publish <bot> <path under artifacts/> [--title TEXT] [--remove]";
+    let mut words = Vec::new();
+    let mut title = String::new();
+    let mut remove = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--title" => title = it.next().ok_or_else(|| anyhow!(USAGE))?.clone(),
+            "--remove" => remove = true,
+            _ => words.push(a.as_str()),
+        }
+    }
+    let [bot, path] = words[..] else {
+        return Err(anyhow!(USAGE));
     };
     let slug = bots::slugify(bot);
     let root = dir(&slug);
@@ -123,31 +199,31 @@ pub fn publish(args: &[String]) -> Result<()> {
         .or_else(|_| rel.strip_prefix("artifacts"))
         .unwrap_or(rel);
     let rel = rel.to_string_lossy().trim_matches('/').to_string();
+    let mut all = published(&slug);
+    if remove {
+        all.retain(|p| p.path != rel);
+        save_published(&slug, &all)?;
+        println!("Removed artifacts/{rel} from what you've published (its files are still there).");
+        return Ok(());
+    }
     let full = root.join(&rel);
     if rel.split('/').any(|s| s == "..") || !full.exists() {
         return Err(anyhow!("{} doesn't exist", full.display()));
     }
-    let (folder, target) = if full.is_dir() {
-        let t = if rel.is_empty() {
-            String::new()
-        } else {
-            format!("{rel}/")
-        };
-        (rel.clone(), t)
-    } else {
-        let folder = rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
-        (folder, rel.clone())
-    };
+    match all.iter_mut().find(|p| p.path == rel) {
+        Some(p) if !title.is_empty() => p.title = title,
+        Some(_) => {}
+        None => all.push(Published {
+            path: rel.clone(),
+            title,
+        }),
+    }
+    save_published(&slug, &all)?;
     let rt: Runtime = match std::fs::read(store::data_dir().join("artifacts.json")) {
         Ok(raw) => serde_json::from_slice(&raw).context("read artifacts.json")?,
         Err(_) => runtime(&slug)?,
     };
-    println!(
-        "{}{PREFIX}{slug}/{}/{}",
-        rt.url,
-        folder_key(&rt.key, &folder),
-        encode(&target)
-    );
+    println!("{}", link(&rt, &slug, &rel));
     Ok(())
 }
 
@@ -502,6 +578,21 @@ mod tests {
         assert!(get(&format!("/a/art-bot/{all}/other/secret.html")).ends_with("no"));
         let other = folder_key(&bot_key("other-bot").unwrap(), "");
         assert!(get(&format!("/a/art-bot/{other}/report/")).starts_with("HTTP/1.1 401"));
+
+        publish(&[
+            slug.into(),
+            "artifacts/report".into(),
+            "--title".into(),
+            "Report".into(),
+        ])
+        .unwrap();
+        let md = published_markdown(slug).unwrap();
+        assert_eq!(
+            md,
+            format!("- [Report](http://127.0.0.1:{LOCAL_PORT}/a/art-bot/{key}/report/)\n")
+        );
+        publish(&[slug.into(), "report".into(), "--remove".into()]).unwrap();
+        assert!(published_markdown(slug).is_none());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
