@@ -219,7 +219,10 @@ pub fn proxy(
     let mut from_client = tcp.try_clone()?;
     std::thread::scope(|sc| {
         sc.spawn(move || {
-            let _ = std::io::copy(&mut from_client, &mut stdin);
+            // On Linux, splicing an idle socket into the pipe can block Docker from
+            // reading the request already queued there. Use buffered reads instead.
+            let from_client: &mut dyn std::io::Read = &mut from_client;
+            let _ = std::io::copy(from_client, &mut stdin);
         });
         let _ = std::io::copy(&mut stdout, &mut tcp);
         let _ = tcp.shutdown(Shutdown::Both);
