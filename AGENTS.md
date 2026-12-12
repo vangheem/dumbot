@@ -18,7 +18,8 @@ the tool bots run inside their containers. `README.md` covers what it does for u
   - `container.rs`: each bot's container `dumbot-<slug>` and the image `dumbot-runner:<hash>`.
     It sets the container's environment, including `PATH`, which replaces the image's.
   - `bots.rs` (bots on disk), `schedule.rs` (wake-ups), `env.rs` (bots' env vars and
-    `dumbot shell`), `mcp.rs`, `browser.rs` (the server's Chrome), `opencode.rs`,
+    `dumbot shell`), `mcp.rs`, `messages.rs` (bots messaging each other, `dumbot tell`),
+    `browser.rs` (the server's Chrome), `opencode.rs`,
     `store.rs`, `update.rs` (release checks and self-install), `appbundle.rs` (macOS).
   - `cli.rs`: `dumbot <command>`; its `USAGE` is `dumbot help`.
   - `docker/Dockerfile`: the bots' image, built on the user's machine; any change to it (or

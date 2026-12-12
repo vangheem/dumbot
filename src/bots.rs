@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
+use crate::messages::Message;
 use crate::opencode::Usage;
 use crate::store::{self, ModelRef};
 
@@ -188,18 +189,25 @@ pub fn save(slug: &str, bot: &Bot) -> Result<()> {
     Ok(())
 }
 
-/// Re-reads the bot, changes it and writes it back, so changes made meanwhile by
-/// `dumbot wake` (from a bot's run) aren't lost.
-///
-/// Holds a lock on the bot meanwhile: a bot may run several `dumbot wake`s at once.
-pub fn update(slug: &str, f: impl FnOnce(&mut Bot)) -> Result<Bot> {
+/// Holds the bot's lock — the one every schedule change takes — while `f` runs, so writes
+/// from `dumbot wake`, `dumbot tell` and the app's can't lose each other. A bot may run
+/// several of them at once.
+pub fn locked<T>(slug: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let lock = std::fs::File::create(dir(slug).join("bot.json.lock"))
         .with_context(|| format!("no bot {slug:?}"))?;
     lock.lock()?;
-    let mut bot = load(slug)?;
-    f(&mut bot);
-    save(slug, &bot)?;
-    Ok(bot)
+    f()
+}
+
+/// Re-reads the bot, changes it and writes it back, so changes made meanwhile by
+/// `dumbot wake` (from a bot's run) aren't lost.
+pub fn update(slug: &str, f: impl FnOnce(&mut Bot)) -> Result<Bot> {
+    locked(slug, || {
+        let mut bot = load(slug)?;
+        f(&mut bot);
+        save(slug, &bot)?;
+        Ok(bot)
+    })
 }
 
 pub fn add_run(slug: &str, run: Run) -> Result<Bot> {
@@ -400,7 +408,8 @@ pub fn prepare(slug: &str, bot: &Bot) -> Result<()> {
     for (rel, template) in MANAGED {
         let path = d.join(rel);
         std::fs::create_dir_all(path.parent().unwrap())?;
-        // Sections first: the user's text is theirs, and isn't scanned for placeholders.
+        // Sections last, so their text is never scanned for placeholders: the user's is
+        // theirs, and the peers' is other bots'.
         let body = template
             .replace("{name}", &bot.name)
             .replace("{dir}", &dir)
@@ -412,9 +421,12 @@ pub fn prepare(slug: &str, bot: &Bot) -> Result<()> {
                 &std::env::var("HOME").unwrap_or_else(|_| "~".into()),
             )
             .replace("{env_section}", &env)
+            .replace("{peers_section}", &crate::messages::section(slug))
             .replace("{user_section}", &user);
         std::fs::write(path, body)?;
     }
+    // Who else runs here, for `dumbot tell` inside the container to check against.
+    crate::messages::write_peers(slug)?;
     // Every shell command in the folder (the run's and its subagents') goes through the
     // container's wrapper, which adds the bot's environment variables; and only the MCP
     // servers the bot opted in to are on.
@@ -460,16 +472,33 @@ fn env_section(slug: &str) -> String {
 }
 
 /// The first prompt of a run: why it's running, the notes left for the wake-ups that woke
-/// it, and the time. Its first line is shown in place of the whole thing.
-pub fn preamble(reason: &str, notes: &[String]) -> String {
+/// it, the messages waiting for it, and the time. Its first line is shown in place of the
+/// whole thing.
+pub fn preamble(reason: &str, notes: &[String], messages: &[Message]) -> String {
     let note = if notes.is_empty() {
         String::new()
     } else {
         let list: Vec<String> = notes.iter().map(|n| format!("- {n}")).collect();
         format!("\nNotes you left for this run:\n{}\n", list.join("\n"))
     };
+    let messages = if messages.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = messages
+            .iter()
+            .map(|m| match &m.from {
+                Some(from) => format!("- {from}: {}", m.text),
+                None => format!("- The user: {}", m.text),
+            })
+            .collect();
+        format!(
+            "\nMessages waiting for this run (answer a bot with `dumbot tell <bot> \
+             <message>`):\n{}\n",
+            list.join("\n")
+        )
+    };
     let now = chrono::Local::now().format("%A %Y-%m-%d %H:%M %Z");
-    format!("{RUN_PREFIX}{reason}\n{note}\nIt is now {now}. Begin your run.")
+    format!("{RUN_PREFIX}{reason}\n{note}{messages}\nIt is now {now}. Begin your run.")
 }
 
 /// Starts a run of a bot in a fresh session of the `dumbot` agent in its container, with
@@ -502,7 +531,7 @@ pub fn start_run(
             usage: None,
         },
     )?;
-    let mut text = preamble(reason, notes);
+    let mut text = preamble(reason, notes, &crate::messages::take(slug));
     if let Some(m) = message {
         text = format!("{text}\n\n{MESSAGE_MARK}{m}");
     }

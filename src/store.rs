@@ -57,6 +57,11 @@ pub fn data_dir() -> PathBuf {
         .join("dumbot")
 }
 
+/// Tests that point the data dir at a scratch folder hold this: the environment is
+/// process-wide, and tests run in parallel.
+#[cfg(test)]
+pub static DATA_DIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn instructions_path() -> PathBuf {
     data_dir().join("instructions.md")
 }

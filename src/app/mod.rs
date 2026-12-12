@@ -425,6 +425,10 @@ impl App {
         for (slug, st) in &self.containers {
             let busy = self.selected.as_deref() == Some(slug.as_str())
                 || self.starting.contains(slug)
+                || crate::services::served(
+                    slug,
+                    std::time::Duration::from_secs_f64(PAUSE_AFTER_SECS),
+                )
                 || self
                     .bots
                     .get(slug)
@@ -916,7 +920,8 @@ impl App {
                     slug,
                     "first run. You were just created: read your purpose, work out how you'll \
                      do the job, rewrite AGENTS.md to match, do a first pass of the work if it \
-                     makes sense, and schedule your next run."
+                     makes sense, and decide whether you need a schedule or should wait for \
+                     the user."
                         .into(),
                     Vec::new(),
                     None,
@@ -1593,6 +1598,11 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         s.next_scan = now + SCAN_SECS;
         tx.wake_after(Duration::from_secs_f64(SCAN_SECS));
         if !s.backend.is_remote() {
+            // Move bots' outbox messages into their targets' inboxes before re-reading, so
+            // a told bot's wake-up is seen this pass.
+            if let Err(e) = crate::messages::deliver() {
+                s.notify(format!("Couldn't deliver bots' messages: {e:#}"), true);
+            }
             s.reload_bots();
         }
         changed = true;
@@ -2516,6 +2526,7 @@ fn demo(s: &mut App) {
 }
 
 pub fn main() {
+    std::thread::spawn(crate::artifacts::serve_local);
     let _ = rune::set_app_icon(include_bytes!("../../assets/icon.png").to_vec());
     let spec = AppSpec {
         scenes: &[
@@ -2737,7 +2748,7 @@ mod live_tests {
         unsafe { std::env::set_var("XDG_DATA_HOME", &tmp) };
         let slug = bots::create("Live test", "Do nothing.").unwrap();
         assert!(bots::list().contains_key(&slug));
-        assert!(bots::preamble("test", &[]).starts_with(bots::RUN_PREFIX));
+        assert!(bots::preamble("test", &[], &[]).starts_with(bots::RUN_PREFIX));
         bots::prepare(&slug, &bots::load(&slug).unwrap()).unwrap();
         assert!(bots::dir(&slug).join(".git").exists());
         assert_eq!(bots::files(&slug)[0].0, "AGENTS.md");

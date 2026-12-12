@@ -85,6 +85,23 @@ from source into `~/.local/bin`.
   type becomes your message to it for that run.
 - **Upload…** in the bot's **•••** menu (or drop files and folders on the bot) copies them into
   the bot's `files/`, wherever it runs, for it to use and refer to; the Files tab lists them.
+- **Artifacts**: bots publish pages (HTML with its CSS and scripts, or Markdown, shown
+  rendered) from their `artifacts/` folder with `dumbot publish <bot> <path>`, and give you
+  the link. Each link carries a key that opens one folder and everything in it, and nothing
+  else. A page can have a backend: `dumbot serve <bot> todo/api --port 8123 -- <command>`
+  sends requests for `artifacts/todo/api/…` to that port in the bot's container, starting
+  the command whenever nothing listens there, so artifacts can be little apps that keep
+  data. Pages aren't sandboxed: they share the server's address and storage, and their
+  scripts can reach what else it serves there (including the server browser's viewer, if
+  you've opened it). Bots on this computer are served at `http://127.0.0.1:7458` while the
+  app runs; on a server, on its own port, at the address `dumbot server url` shows
+  (`dumbot server tunnel` sets it to the tunnel's). Deleting `artifacts.key` in dumBot's
+  data folder revokes every link.
+- **Bots can message each other**: every bot's system prompt lists the other bots on the
+  machine and what each is for (the Purpose in its AGENTS.md). `dumbot tell <bot> <message>`
+  — run by a bot, or by you — hands the message to that bot's next run, and an idle bot
+  wakes for it within a minute; a busy one gets it on its next. Bots answer the same way.
+  Nothing else is shared: folders, files and variables stay each bot's own.
 - A default model (bottom of the sidebar) and a model per bot. Changing either also switches
   the bot's latest run, so a run that's working or that you message next uses it.
 
@@ -281,7 +298,8 @@ Each bot lives in `~/.local/share/dumbot/bots/<slug>/`:
   - `agents/dumbot.md`: the agent every run uses. Its system prompt is the bot's operating
     loop: journal and update memory after each step, edit `AGENTS.md` the moment it learns
     something, fan independent work out to several subagents at once, review itself, then
-    schedule the next run. It may edit its folder and run `dumbot wake` without asking.
+    schedule the next run if its purpose needs one (bots that just wait for you stay on
+    demand). It may edit its folder and run `dumbot wake` without asking.
   - `agents/dumbot-worker.md`: a subagent for parallel tasks, which writes its results under
     `memory/work/`.
   - `skills/dumbot-evolve/SKILL.md`: how to restructure `AGENTS.md` and write its own skills
@@ -293,7 +311,7 @@ The folder is a git repository, because opencode only loads a folder's `AGENTS.m
 `.opencode/` agents in a project.
 
 Every run is a new opencode session. Its first prompt says why the bot woke up and passes on
-any note its last run left. Bots schedule themselves with:
+any note its last run left, and any messages waiting for it. Bots schedule themselves with:
 
 ```sh
 dumbot wake <bot> in 30m                     # one-off: in 2h, in 1d, at 09:00, at 2026-12-01 09:00
@@ -311,6 +329,14 @@ the rule or wake-up it was given with, and the run that wakes gets the notes of 
 A bot whose last run is still working (or waiting on its subagents) waits for it to finish.
 On this computer, bots only wake while the app is running; times missed while it was closed
 run once when it next starts. A server wakes its bots whether or not the app is open.
+
+Bots also message each other. Each bot's prompt lists its peers with their purposes, and
+`dumbot tell <bot> <message>` delivers into the target's inbox: every run starts with the
+messages waiting for it, and a told bot wakes within a minute when it's idle (a busy one
+gets the message on its next run). From inside a container — where a bot can only write its
+own folder — the message waits in its `outbox/` for the app or the server to move it; from
+your terminal it's delivered at once. Replies come back the same way, so a bot that asked
+for something hears the answer on its next run.
 
 ## Containers
 

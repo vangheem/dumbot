@@ -658,6 +658,10 @@ fn write_runtime_files(slug: &str, bot: &Bot) -> Result<Vec<Issue>> {
             "[credential \"https://github.com\"]\n\thelper = \n\thelper = !gh auth git-credential\n",
         );
     }
+    write_private(
+        &state_dir(slug).join("artifacts.json"),
+        &serde_json::to_vec(&crate::artifacts::runtime(slug)?)?,
+    )?;
     let home = state_dir(slug).join("home");
     std::fs::create_dir_all(&home)?;
     std::fs::write(home.join(".gitconfig"), git)?;
@@ -680,6 +684,11 @@ fn container_spec(slug: &str, bot: &Bot, image: &str) -> Result<Spec> {
         (
             st.join("env.json"),
             store::data_dir().join("env.json"),
+            true,
+        ),
+        (
+            st.join("artifacts.json"),
+            store::data_dir().join("artifacts.json"),
             true,
         ),
     ];
@@ -1027,6 +1036,63 @@ pub fn logs(slug: &str, n: usize) -> String {
             .to_string()
         })
         .unwrap_or_default()
+}
+
+/// Gets an existing container running: resumes it if paused, starts it if stopped.
+pub fn wake(slug: &str) -> Result<()> {
+    match state(slug).as_deref() {
+        Some("running") => Ok(()),
+        Some("paused") => resume(slug),
+        Some(_) => docker(&["start", &name(slug)]).map(|_| ()),
+        None => Err(anyhow!("the bot has no container yet; run it once first")),
+    }
+}
+
+/// Whether something listens on `port` inside the bot's container.
+pub fn listening(slug: &str, port: u16) -> bool {
+    docker(&[
+        "exec",
+        &name(slug),
+        "bash",
+        "-c",
+        &format!(": </dev/tcp/127.0.0.1/{port}"),
+    ])
+    .is_ok()
+}
+
+/// Runs `command` in the background in the bot's container, in its folder, with its shell.
+pub fn exec_detached(slug: &str, command: &str) -> Result<()> {
+    let dir = bots::dir(slug).display().to_string();
+    docker(&[
+        "exec",
+        "-d",
+        "-w",
+        &dir,
+        &name(slug),
+        "dumbot-shell",
+        "-c",
+        command,
+    ])
+    .map(|_| ())
+}
+
+/// A connection to `127.0.0.1:port` inside the bot's container, over the child's stdin and
+/// stdout.
+pub fn bridge(slug: &str, port: u16) -> Result<std::process::Child> {
+    Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            &name(slug),
+            "socat",
+            "-",
+            &format!("TCP:127.0.0.1:{port}"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("run docker")
 }
 
 /// Freezes an idle container; the next run resumes it at once.

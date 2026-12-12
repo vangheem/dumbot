@@ -26,6 +26,8 @@ pub const USAGE: &str = "\
   dumbot server approve <code>   pair the app showing <code>
   dumbot server clients          list paired apps and pending requests
   dumbot server revoke <fp>      unpair an app (by fingerprint prefix)
+  dumbot server url [URL]        show or set the address in bots' artifact links,
+                                 like https://bots.example.com
   dumbot server tunnel <hostname>
                                  reach this server from anywhere through a Cloudflare tunnel
                                  (needs cloudflared, logged in: `cloudflared tunnel login`)
@@ -67,6 +69,18 @@ pub fn cli(args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("tunnel") => tunnel(&args[1..]),
+        Some("url") => {
+            let path = crate::artifacts::public_url_file();
+            match args.get(1) {
+                Some(u) => {
+                    std::fs::create_dir_all(path.parent().unwrap())?;
+                    std::fs::write(&path, u.trim().trim_end_matches('/'))?;
+                    println!("Bots' artifact links start with {} now.", u.trim());
+                }
+                None => println!("{}", crate::artifacts::base_url()),
+            }
+            Ok(())
+        }
         Some("revoke") => {
             let prefix = args
                 .get(1)
@@ -146,6 +160,10 @@ fn connection(tcp: TcpStream, cfg: Arc<rustls::ServerConfig>) -> Result<()> {
     // Plain HTTP for `/view/...` (the server browser's viewer), authenticated by a token/cookie.
     if crate::view::is_view_request(&tcp)? {
         return crate::view::handle_http(tcp);
+    }
+    // Plain HTTP for `/a/...` (bots' published artifacts), authenticated by key/cookie.
+    if crate::artifacts::is_request(&tcp)? {
+        return crate::artifacts::handle_http(tcp);
     }
     // Straight from the app, or through a proxy as a WebSocket (see `transport`).
     let tcp = Sock::accept(tcp)?;
@@ -247,6 +265,11 @@ fn tick(last_busy: &mut HashMap<String, Instant>) -> Result<()> {
     }
     let states = container::states()?;
     let active = api::active(&states);
+    // Bots' outbox messages move into their targets' inboxes before waking anyone, so a
+    // told bot wakes on this pass.
+    if let Err(e) = crate::messages::deliver() {
+        eprintln!("messages: {e:#}");
+    }
     let starting = api::starting();
     let now = bots::now();
     let mut bots = bots::list();
@@ -274,7 +297,10 @@ fn tick(last_busy: &mut HashMap<String, Instant>) -> Result<()> {
             last_busy.remove(&slug);
             continue;
         }
-        let busy = working || starting.contains_key(&slug) || api::touched(&slug, PAUSE_AFTER);
+        let busy = working
+            || starting.contains_key(&slug)
+            || api::touched(&slug, PAUSE_AFTER)
+            || crate::services::served(&slug, PAUSE_AFTER);
         let last = last_busy.entry(slug.clone()).or_insert_with(Instant::now);
         if busy {
             *last = Instant::now();
@@ -412,6 +438,11 @@ fn tunnel(args: &[String]) -> Result<()> {
             config.display()
         ),
     )?;
+    std::fs::create_dir_all(crate::store::data_dir())?;
+    std::fs::write(
+        crate::artifacts::public_url_file(),
+        format!("https://{hostname}"),
+    )?;
     run("systemctl", &["--user", "daemon-reload"])?;
     run("systemctl", &["--user", "enable", TUNNEL_UNIT])?;
     run("systemctl", &["--user", "restart", TUNNEL_UNIT])?;
@@ -424,7 +455,7 @@ fn tunnel(args: &[String]) -> Result<()> {
 }
 
 /// The port the installed service listens on.
-fn listen_port() -> u16 {
+pub(crate) fn listen_port() -> u16 {
     std::fs::read_to_string(home().join(".config/systemd/user").join(UNIT))
         .ok()
         .and_then(|u| {

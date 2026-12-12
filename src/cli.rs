@@ -1,5 +1,6 @@
-//! Commands bots (and people) run: `dumbot wake <bot> <when> [--note TEXT]` and
-//! `dumbot list`. They change `bot.json` directly; the running app notices within seconds.
+//! Commands bots (and people) run: `dumbot wake <bot> <when> [--note TEXT]`,
+//! `dumbot tell <bot> <message>` and `dumbot list`. They change `bot.json` (or a bot's
+//! inbox) directly; the running app notices within seconds.
 
 use anyhow::{Context, Result, anyhow};
 
@@ -14,6 +15,9 @@ pub fn run(args: &[String]) -> bool {
         Some("doctor") => doctor(),
         Some("server") => crate::server::cli(&args[2..]),
         Some("mcp") => crate::mcp::cli(&args[2..]),
+        Some("tell") => crate::messages::cli(&args[2..]),
+        Some("publish") => crate::artifacts::publish(&args[2..]),
+        Some("serve") => crate::services::cli(&args[2..]),
         Some("install-server") => crate::server::install(&args[2..]),
         Some("uninstall-server") => crate::server::uninstall(),
         Some("update") => update(),
@@ -45,11 +49,17 @@ const USAGE: &str = "dumBot: bots that rewrite themselves, run through opencode.
   dumbot                         open the app
   dumbot list                    list bots and when they wake
   dumbot run <bot> [message]     start a run now (in its container) and print its session id
+  dumbot tell <bot> <message>    a message for a bot's next run: bots tell each other, and an
+                                 idle bot wakes for it within a minute
   dumbot doctor                  check Docker, the bot image and each bot's container
   dumbot wake <bot> <when> [--note TEXT]
         <when>: now | in 30m | in 1h30m | at 09:00 | at 2026-12-01 09:00 | every 6h
                 | on wed,thu at 19:00 | on weekends at 10:00,18:00 | off
         Weekly rules add up; in/at add a one-off wake-up; off clears everything.
+  dumbot publish <bot> <path>    print a link to a file or folder in the bot's artifacts/
+  dumbot serve <bot> <mount> --port PORT -- <command…>
+                                 publish a service the bot runs at artifacts/<mount>
+                                 (`… <mount> off` removes it; `dumbot serve <bot>` lists them)
   dumbot mcp <bot> add|remove|list   MCP servers a bot installs for itself (`dumbot mcp x` for help)
   dumbot connect <host[:port]>   manage the bots on a dumBot server (pairs on first use)
   dumbot disconnect              manage this computer's bots again

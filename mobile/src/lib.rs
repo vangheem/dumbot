@@ -635,7 +635,8 @@ impl App {
                             slug,
                             "first run. You were just created: read your purpose, work out how \
                              you'll do the job, rewrite AGENTS.md to match, do a first pass of \
-                             the work if it makes sense, and schedule your next run."
+                             the work if it makes sense, and decide whether you need a schedule \
+                             or should wait for the user."
                                 .into(),
                             None,
                         );
@@ -1300,6 +1301,16 @@ fn bots_screen(s: &App, k: &Kit) -> El {
         s.model_name(s.default_model.as_ref(), "opencode default"),
         |s: &mut App| s.open_picker(None),
     ));
+    if let Some(b) = &s.browser {
+        let value = match (b.handoffs.len(), &b.problem) {
+            (n, _) if n > 0 => format!("{n} waiting"),
+            (_, Some(p)) => p.clone(),
+            _ => "Open".to_string(),
+        };
+        list = list.child(setting_row(k, "Server browser", value, |s: &mut App| {
+            s.open_server_browser()
+        }));
+    }
     let server = s
         .store
         .remote

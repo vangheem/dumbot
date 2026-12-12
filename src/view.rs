@@ -43,7 +43,7 @@ fn http_base(addr: &str) -> String {
     }
 }
 
-fn random_hex(bytes: usize) -> Result<String> {
+pub(crate) fn random_hex(bytes: usize) -> Result<String> {
     let mut buf = vec![0u8; bytes];
     SystemRandom::new()
         .fill(&mut buf)
@@ -245,7 +245,7 @@ fn handle_http_to(mut tcp: TcpStream, upstream_port: u16) -> Result<()> {
     Ok(())
 }
 
-fn read_head(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn read_head(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
     loop {
@@ -272,14 +272,14 @@ fn strip_prefix_target(target: &str) -> String {
     }
 }
 
-fn header_val<'a>(headers: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
+pub(crate) fn header_val<'a>(headers: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| *v)
 }
 
-fn is_https(headers: &[(&str, &str)]) -> bool {
+pub(crate) fn is_https(headers: &[(&str, &str)]) -> bool {
     header_val(headers, "x-forwarded-proto").is_some_and(|v| v.eq_ignore_ascii_case("https"))
         || header_val(headers, "cf-visitor").is_some_and(|v| v.contains("\"https\""))
 }
@@ -300,7 +300,7 @@ fn cookie_val<'a>(headers: &[(&'a str, &'a str)], name: &str) -> Option<&'a str>
     None
 }
 
-fn query_param<'a>(target: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn query_param<'a>(target: &'a str, name: &str) -> Option<&'a str> {
     let (_, query) = target.split_once('?')?;
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -312,7 +312,7 @@ fn query_param<'a>(target: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-fn write_error(tcp: &mut TcpStream, status: &str, message: &str) -> Result<()> {
+pub(crate) fn write_error(tcp: &mut TcpStream, status: &str, message: &str) -> Result<()> {
     let body = format!(
         "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
          <title>dumBot</title><body style=\"font-family:system-ui,sans-serif;max-width:30rem;margin:4rem auto;padding:0 1rem\">\
