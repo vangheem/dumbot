@@ -151,16 +151,17 @@ fn mark(slug: &str) {
         .insert(slug.into(), Instant::now());
 }
 
-/// Whether this is the first start attempt of the service within the window, recording the
-/// attempt either way: concurrent requests wait for the one start instead of piling on
-/// duplicate ones.
+/// Claims a start attempt if no attempt is still within the window. Requests that wait
+/// for an existing attempt leave its retry deadline unchanged.
 fn first_start(slug: &str, port: u16) -> bool {
     let key = format!("{slug}:{port}");
     let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
     let all = started.get_or_insert_with(HashMap::new);
-    let fresh = all.get(&key).is_some_and(|t| t.elapsed() < START_WINDOW);
+    if all.get(&key).is_some_and(|t| t.elapsed() < START_WINDOW) {
+        return false;
+    }
     all.insert(key, Instant::now());
-    !fresh
+    true
 }
 
 /// Gets the container up and the service listening, starting it if it isn't. Every docker
@@ -287,6 +288,27 @@ mod tests {
         assert!(!first_start("gate-test", 1));
         assert!(first_start("gate-test", 2));
         assert!(first_start("gate-test-other", 1));
+    }
+
+    #[test]
+    fn waiting_requests_do_not_extend_the_retry_window() {
+        let key = "retry-test:1";
+        let attempt = Instant::now() - START_WINDOW / 2;
+        let record_attempt = |at| {
+            STARTED
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(key.into(), at);
+        };
+        record_attempt(attempt);
+        assert!(!first_start("retry-test", 1));
+        assert!(!first_start("retry-test", 1));
+        assert_eq!(STARTED.lock().unwrap().as_ref().unwrap()[key], attempt);
+
+        record_attempt(Instant::now() - START_WINDOW);
+        assert!(first_start("retry-test", 1));
+        assert!(!first_start("retry-test", 1));
     }
 
     #[test]
