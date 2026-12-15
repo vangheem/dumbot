@@ -148,6 +148,60 @@ fn toggle_row(
     )
 }
 
+fn peers_dialog(s: &App, slug: &str, peers: &BTreeSet<String>, k: &Kit, layer: &mut Vec<El>) {
+    let mut body = Vec::new();
+    let unavailable = peers.iter().filter(|peer| !s.bots.contains_key(*peer));
+    for peer in s.bots.keys().chain(unavailable) {
+        if peer == slug {
+            continue;
+        }
+        let (name, about) = s.bots.get(peer).map_or_else(
+            || (peer.as_str(), "Bot unavailable"),
+            |bot| (bot.name.as_str(), peer.as_str()),
+        );
+        let id = peer.clone();
+        body.push(
+            toggle_row(
+                k,
+                name,
+                about,
+                None,
+                peers.contains(peer),
+                move |s: &mut App| {
+                    let (_, peers) = s.peers_edit.as_mut().expect("dialog open");
+                    if !peers.remove(&id) {
+                        peers.insert(id.clone());
+                    }
+                },
+            )
+            .key(format!("peer/{peer}")),
+        );
+    }
+    if body.is_empty() {
+        body.push(
+            text("There are no other bots on this host.")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    let save = Button::new("Save")
+        .variant(ButtonVariant::Contrast)
+        .on_press(|s: &mut App| s.save_peers())
+        .build(k);
+    let name = s.bots.get(slug).map_or(slug, |b| b.name.as_str());
+    modal(
+        "bot-messaging",
+        &format!("{name} bot messaging"),
+        Some(
+            "Choose which bots this bot can message. Their names and purposes appear in each new run. To allow replies, enable this bot in the other bot's messaging settings too.",
+        ),
+        body,
+        vec![cancel(k), save],
+        k,
+        layer,
+    );
+}
+
 fn sandbox_dialog(s: &App, e: &SandboxEdit, k: &Kit, layer: &mut Vec<El>) {
     let mut body = vec![label(k, "Tools")];
     for t in container::TOOLS {
@@ -698,6 +752,7 @@ fn close_dialogs(s: &mut App) {
     s.env_edit = None;
     s.show_issues = false;
     s.sandbox_edit = None;
+    s.peers_edit = None;
     s.connect = None;
     s.mcp_edit = None;
     s.upload_open = false;
@@ -780,6 +835,9 @@ pub(super) fn dialogs(s: &App, k: &Kit, layer: &mut Vec<El>) {
     }
     if let Some(e) = &s.sandbox_edit {
         sandbox_dialog(s, e, k, layer);
+    }
+    if let Some((slug, peers)) = &s.peers_edit {
+        peers_dialog(s, slug, peers, k, layer);
     }
     if s.show_issues {
         issues_dialog(s, k, layer);

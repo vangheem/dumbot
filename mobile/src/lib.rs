@@ -2253,7 +2253,8 @@ fn model_screen(s: &App, k: &Kit) -> El {
                 text(detail.to_string())
                     .font(k.ty.small)
                     .color(k.c.text_faint)
-                    .truncate(),
+                    .w_full()
+                    .wrap(),
             );
         }
         let mut r = row()
@@ -2265,6 +2266,7 @@ fn model_screen(s: &App, k: &Kit) -> El {
             .radius(8.0)
             .role("button")
             .label(name.to_string())
+            .description(detail)
             .focusable(true)
             .on_press(move |s: &mut App| s.choose_model(&key2))
             .child(info);

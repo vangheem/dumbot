@@ -7,7 +7,7 @@
 //! - `bot.json`: dumBot's record of the bot's model, schedule and runs. Bots change their
 //!   schedule through `dumbot wake`, never by editing it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -56,6 +56,9 @@ pub struct Bot {
     /// What the bot's container gets besides opencode.
     #[serde(default, skip_serializing_if = "Sandbox::is_empty")]
     pub sandbox: Sandbox,
+    /// Bots this bot can message, by slug.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub peers: BTreeSet<String>,
 }
 
 /// The optional parts of a bot's container, all opt-in.
@@ -409,6 +412,8 @@ pub fn prepare(slug: &str, bot: &Bot) -> Result<()> {
     std::fs::create_dir_all(d.join("scripts"))?;
     let dir = d.display().to_string();
     let (user, env) = (user_section(), env_section(slug));
+    let peers = crate::messages::peers(slug, bot);
+    let peers_section = crate::messages::section(&peers);
     for (rel, template) in MANAGED {
         let path = d.join(rel);
         std::fs::create_dir_all(path.parent().unwrap())?;
@@ -425,12 +430,11 @@ pub fn prepare(slug: &str, bot: &Bot) -> Result<()> {
                 &std::env::var("HOME").unwrap_or_else(|_| "~".into()),
             )
             .replace("{env_section}", &env)
-            .replace("{peers_section}", &crate::messages::section(slug))
+            .replace("{peers_section}", &peers_section)
             .replace("{user_section}", &user);
         std::fs::write(path, body)?;
     }
-    // Who else runs here, for `dumbot tell` inside the container to check against.
-    crate::messages::write_peers(slug)?;
+    crate::messages::write_peers(slug, &peers)?;
     // Every shell command in the folder (the run's and its subagents') goes through the
     // container's wrapper, which adds the bot's environment variables; and only the MCP
     // servers the bot opted in to are on.
@@ -495,11 +499,7 @@ pub fn preamble(reason: &str, notes: &[String], messages: &[Message]) -> String 
                 None => format!("- The user: {}", m.text),
             })
             .collect();
-        format!(
-            "\nMessages waiting for this run (answer a bot with `dumbot tell <bot> \
-             <message>`):\n{}\n",
-            list.join("\n")
-        )
+        format!("\nMessages waiting for this run:\n{}\n", list.join("\n"))
     };
     let now = chrono::Local::now().format("%A %Y-%m-%d %H:%M %Z");
     format!("{RUN_PREFIX}{reason}\n{note}{messages}\nIt is now {now}. Begin your run.")
