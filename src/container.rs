@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -87,6 +87,53 @@ fn docker(args: &[&str]) -> Result<String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// One of docker's quick control commands (inspect, ps, start, unpause, exec), which should
+/// answer in moments and never in minutes: if it hasn't answered within `within`, it's
+/// killed and reported, so a stuck one can't wedge whatever waits on it — a proxying
+/// request, or the scheduler. Its stdout and stderr are small, so reading them after exit
+/// can't stall. Builds and pulls keep using [`docker`], which waits as long as they take.
+fn docker_quick(args: &[&str], within: Duration) -> Result<String> {
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run docker (is Docker installed?)")?;
+    let until = Instant::now() + within;
+    let status = loop {
+        if let Some(status) = child.try_wait().context("wait for docker")? {
+            break status;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!(
+                "docker {} didn't answer within {}s",
+                args.first().unwrap_or(&""),
+                within.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut out = String::new();
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_string(&mut out);
+    }
+    let mut err = String::new();
+    if let Some(mut o) = child.stderr.take() {
+        let _ = o.read_to_string(&mut err);
+    }
+    if !status.success() {
+        return Err(anyhow!(
+            "docker {}: {}",
+            args.first().unwrap_or(&""),
+            err.trim()
+        ));
+    }
+    Ok(out.trim().to_string())
 }
 
 /// Docker's server version, or why it can't be used.
@@ -559,14 +606,17 @@ pub fn mcp_config(slug: &str, bot: &Bot) -> Value {
 
 /// A container's state: `running`, `paused`, `exited`, … (Docker's words).
 pub fn states() -> Result<HashMap<String, String>> {
-    let out = docker(&[
-        "ps",
-        "-a",
-        "--filter",
-        "label=dumbot.bot",
-        "--format",
-        "{{.Label \"dumbot.bot\"}}\t{{.State}}",
-    ])?;
+    let out = docker_quick(
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            "label=dumbot.bot",
+            "--format",
+            "{{.Label \"dumbot.bot\"}}\t{{.State}}",
+        ],
+        Duration::from_secs(30),
+    )?;
     Ok(out
         .lines()
         .filter_map(|l| l.split_once('\t'))
@@ -576,7 +626,11 @@ pub fn states() -> Result<HashMap<String, String>> {
 
 /// One bot's container state, if it has a container.
 pub fn state(slug: &str) -> Option<String> {
-    docker(&["inspect", "--format", "{{.State.Status}}", &name(slug)]).ok()
+    docker_quick(
+        &["inspect", "--format", "{{.State.Status}}", &name(slug)],
+        Duration::from_secs(10),
+    )
+    .ok()
 }
 
 fn password(slug: &str) -> Result<String> {
@@ -1043,36 +1097,42 @@ pub fn wake(slug: &str) -> Result<()> {
     match state(slug).as_deref() {
         Some("running") => Ok(()),
         Some("paused") => resume(slug),
-        Some(_) => docker(&["start", &name(slug)]).map(|_| ()),
+        Some(_) => docker_quick(&["start", &name(slug)], Duration::from_secs(30)).map(|_| ()),
         None => Err(anyhow!("the bot has no container yet; run it once first")),
     }
 }
 
 /// Whether something listens on `port` inside the bot's container.
 pub fn listening(slug: &str, port: u16) -> bool {
-    docker(&[
-        "exec",
-        &name(slug),
-        "bash",
-        "-c",
-        &format!(": </dev/tcp/127.0.0.1/{port}"),
-    ])
+    docker_quick(
+        &[
+            "exec",
+            &name(slug),
+            "bash",
+            "-c",
+            &format!(": </dev/tcp/127.0.0.1/{port}"),
+        ],
+        Duration::from_secs(10),
+    )
     .is_ok()
 }
 
 /// Runs `command` in the background in the bot's container, in its folder, with its shell.
 pub fn exec_detached(slug: &str, command: &str) -> Result<()> {
     let dir = bots::dir(slug).display().to_string();
-    docker(&[
-        "exec",
-        "-d",
-        "-w",
-        &dir,
-        &name(slug),
-        "dumbot-shell",
-        "-c",
-        command,
-    ])
+    docker_quick(
+        &[
+            "exec",
+            "-d",
+            "-w",
+            &dir,
+            &name(slug),
+            "dumbot-shell",
+            "-c",
+            command,
+        ],
+        Duration::from_secs(10),
+    )
     .map(|_| ())
 }
 
@@ -1097,12 +1157,20 @@ pub fn bridge(slug: &str, port: u16) -> Result<std::process::Child> {
 
 /// Freezes an idle container; the next run resumes it at once.
 pub fn pause(slug: &str) -> Result<()> {
-    docker(&["pause", &name(slug)]).map(|_| ())
+    docker_quick(&["pause", &name(slug)], Duration::from_secs(30)).map(|_| ())
 }
 
-/// Unfreezes a paused container, so its sessions can be read.
+/// Unfreezes a paused container, so its sessions can be read. Callers racing to resume the
+/// same container (requests now wake it unserialized) are both fine: whoever loses finds the
+/// container already running, which is all this was asked to ensure.
 pub fn resume(slug: &str) -> Result<()> {
-    docker(&["unpause", &name(slug)]).map(|_| ())
+    if let Err(e) = docker_quick(&["unpause", &name(slug)], Duration::from_secs(30)) {
+        return match state(slug).as_deref() {
+            Some("running") => Ok(()),
+            _ => Err(e),
+        };
+    }
+    Ok(())
 }
 
 /// Removes a bot's container and what dumBot keeps for it (on deleting the bot).
