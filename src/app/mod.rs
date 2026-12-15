@@ -1,7 +1,7 @@
 //! dumBot: bots on the left, the selected bot's markdown in the middle, and its opencode runs
 //! on the right. Bots wake on their own schedules while the app runs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -11,8 +11,8 @@ use rune_kit::shell::{
 };
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
-    IconButton, IconButtonVariant, Kit, Markdown, Menu, MenuItem, SegmentedControl, Spinner,
-    TextArea, TextInput,
+    IconButton, IconButtonVariant, Kit, Markdown, Menu, MenuItem, SegmentedControl, Select,
+    SelectAppearance, Spinner, TextArea, TextInput,
 };
 
 use crate::api::{self, Backend, Change, Request, SessionAction};
@@ -199,6 +199,7 @@ struct App {
     next_doctor: f64,
     show_issues: bool,
     sandbox_edit: Option<SandboxEdit>,
+    peers_edit: Option<(String, BTreeSet<String>)>,
     /// Why the shown run can't be read.
     chat_error: Option<(String, String)>,
     /// The app clock at the last poll, for elapsed times in views.
@@ -283,6 +284,7 @@ fn init() -> App {
         next_doctor: 0.0,
         show_issues: false,
         sandbox_edit: None,
+        peers_edit: None,
         chat_error: None,
         clock: 0.0,
         sidebar: PaneState::new(280.0).range(200.0, 480.0),
@@ -1176,6 +1178,22 @@ impl App {
         });
     }
 
+    fn open_peers(&mut self) {
+        if let Some(slug) = &self.selected
+            && let Some(bot) = self.bots.get(slug)
+        {
+            self.peers_edit = Some((slug.clone(), bot.peers.clone()));
+        }
+    }
+
+    fn save_peers(&mut self) {
+        if let Some((slug, peers)) = self.peers_edit.clone()
+            && self.update_bot(&slug, Change::Peers(peers)).is_some()
+        {
+            self.peers_edit = None;
+        }
+    }
+
     fn save_sandbox(&mut self) {
         let Some(e) = self.sandbox_edit.take() else {
             return;
@@ -1901,7 +1919,7 @@ fn notify_desktop(msg: &str) {
     }
 }
 
-/// The bot's ••• menu: its schedule, environment, MCP servers, container and uploads.
+/// The bot's ••• menu: settings and uploads.
 fn bot_menu(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let trigger = small("•••", ButtonVariant::Ghost)
         .on_press(|s: &mut App| s.bot_menu = !s.bot_menu)
@@ -1923,18 +1941,95 @@ fn bot_menu(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .item(item("Schedule", |s| s.tab = Tab::Schedule))
         .item(item("Environment…", |s| s.open_env(s.selected.clone())))
         .item(item("MCP…", |s| s.open_mcp(s.selected.clone())))
+        .item(item("Bot messaging…", |s| s.open_peers()))
         .item(item("Container…", |s| s.open_sandbox()))
         .separator()
         .item(item("Upload…", |s| s.upload_open = true))
         .build(k, layer)
 }
 
-/// The combobox's current id: the model's key, or "" (the default option) for none. A model
-/// that isn't an option (models still loading, or since disabled) gives none, so the
-/// placeholder shows instead of a blank field.
-fn known(options: &[ComboboxOption], m: Option<&ModelRef>) -> Option<String> {
-    let key = m.map_or(String::new(), ModelRef::key);
-    options.iter().any(|o| o.id == key).then_some(key)
+fn model_picker(s: &App, k: &Kit, layer: &mut Vec<El>, bot: Option<&Bot>) -> El {
+    let (key, label, default, configured) = match bot {
+        Some(bot) => ("bot-model", "Model", "Default model", bot.model.as_ref()),
+        None => (
+            "default-model",
+            "Default model",
+            "opencode default",
+            s.default_model.as_ref(),
+        ),
+    };
+    let current = configured.map_or(String::new(), ModelRef::key);
+    let disabled = s.models.is_empty();
+    let selected = s.models.iter().find(|o| o.id == current);
+    let value = configured
+        .map(|model| selected.map_or(model.id.as_str(), |o| o.label.as_str()))
+        .or((!disabled).then_some(default));
+    let provider = configured
+        .or(s.default_model.as_ref())
+        .map(|model| model.provider.as_str())
+        .unwrap_or_default();
+    let trigger = Select::new::<&str>(format!("{key}-value"), &[])
+        .label(label)
+        .current(value)
+        .placeholder(if disabled && bot.is_none() {
+            "Loading models…"
+        } else {
+            default
+        })
+        .appearance(SelectAppearance::Field)
+        .width(240.0)
+        .disabled(disabled)
+        .trigger(k)
+        .description(provider);
+
+    let mut options = vec![ComboboxOption::new("", default)];
+    options.extend(s.models.iter().cloned().map(|mut option| {
+        // Give the provider the first slot when the window is too narrow for both labels.
+        if !option.detail.is_empty() {
+            std::mem::swap(&mut option.label, &mut option.detail);
+        }
+        option
+    }));
+    // Estimate space for the longest row, including its padding and selection mark.
+    // Rune fits the popover to the window when less space is available.
+    let width = options.iter().fold(280.0_f32, |width, option| {
+        width
+            .max((option.label.chars().count() + option.detail.chars().count()) as f32 * 8.0 + 56.0)
+    });
+    let combo = if bot.is_some() {
+        Combobox::new(key, &s.model_combo, &options, |s: &mut App| {
+            &mut s.model_combo
+        })
+        .max_height(320.0)
+        .on_choose(|s, id, _| s.choose_bot_model(id))
+    } else {
+        Combobox::new(key, &s.default_combo, &options, |s: &mut App| {
+            &mut s.default_combo
+        })
+        .max_height(360.0)
+        .on_choose(|s, id, _| s.choose_default_model(id))
+    };
+    let field = combo
+        .label(label)
+        .current((configured.is_none() || selected.is_some()).then_some(current.as_str()))
+        .search_placeholder("Search models")
+        .trigger(trigger)
+        .width(width)
+        .placement(rune_kit::Placement::TopStart)
+        .disabled(disabled)
+        .build(k, layer);
+    let mut picker = col().w(240.0).gap(2.0).child(field);
+    if !provider.is_empty() {
+        picker = picker.child(
+            text(provider)
+                .w_full()
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .a11y_hidden(),
+        );
+    }
+    picker
 }
 
 fn sidebar(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -2006,29 +2101,7 @@ fn sidebar(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .key("update-available"),
         );
     }
-    let mut options = vec![ComboboxOption::new("", "opencode default")];
-    options.extend(s.models.iter().cloned());
-    let current = known(&options, s.default_model.as_ref());
-    let model = Combobox::new(
-        "default-model",
-        &s.default_combo,
-        &options,
-        |s: &mut App| &mut s.default_combo,
-    )
-    .label("Default model")
-    .current(current.as_deref())
-    .placeholder(if s.models.is_empty() {
-        "Loading models…"
-    } else {
-        "opencode default"
-    })
-    .search_placeholder("Search models")
-    .width(240.0)
-    .max_height(360.0)
-    .placement(rune_kit::Placement::TopStart)
-    .disabled(s.models.is_empty())
-    .on_choose(|s: &mut App, id: &str, _: &mut Tx| s.choose_default_model(id))
-    .build(k, layer);
+    let model = model_picker(s, k, layer, None);
     footer = footer.child(
         col()
             .w_full()

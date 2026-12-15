@@ -49,8 +49,7 @@ const USAGE: &str = "dumBot: bots that rewrite themselves, run through opencode.
   dumbot                         open the app
   dumbot list                    list bots and when they wake
   dumbot run <bot> [message]     start a run now (in its container) and print its session id
-  dumbot tell <bot> <message>    a message for a bot's next run: bots tell each other, and an
-                                 idle bot wakes for it within a minute
+  dumbot tell <bot> <message>    a message for a bot's next run; bots can tell configured peers
   dumbot doctor                  check Docker, the bot image and each bot's container
   dumbot wake <bot> <when> [--note TEXT]
         <when>: now | in 30m | in 1h30m | at 09:00 | at 2026-12-01 09:00 | every 6h

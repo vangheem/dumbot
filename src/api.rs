@@ -2,7 +2,7 @@
 //! computer, or sent to a dumBot server (see `remote` and `server`). Either way `handle` does
 //! the work, on the machine the bots live on.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -118,6 +118,7 @@ pub enum Change {
     },
     RemoveWakeup(Item),
     Sandbox(Sandbox),
+    Peers(BTreeSet<String>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -420,6 +421,7 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
                 } => schedule::apply(b, schedule, note, now),
                 Change::RemoveWakeup(item) => schedule::remove(b, item),
                 Change::Sandbox(s) => b.sandbox = s,
+                Change::Peers(peers) => b.peers = peers,
             })?)
         }
         Request::Instructions => to(store::instructions()),

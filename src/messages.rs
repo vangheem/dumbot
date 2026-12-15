@@ -31,8 +31,7 @@ pub struct Message {
     pub text: String,
 }
 
-/// The other bots on this machine, written into a bot's `.opencode/peers.json` before each
-/// run: it's what `dumbot tell` inside a container can check against.
+/// A configured peer, written into `.opencode/peers.json` for `dumbot tell` in the container.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Peer {
     pub slug: String,
@@ -43,42 +42,45 @@ pub fn peers_path(slug: &str) -> PathBuf {
     bots::dir(slug).join(".opencode/peers.json")
 }
 
-/// Called from `bots::prepare` before each run.
-pub fn write_peers(slug: &str) -> Result<()> {
-    let peers: Vec<Peer> = bots::list()
-        .into_iter()
-        .filter(|(s, _)| s != slug)
-        .map(|(s, b)| Peer {
-            slug: s,
-            name: b.name,
+pub fn peers(slug: &str, bot: &bots::Bot) -> Vec<Peer> {
+    bot.peers
+        .iter()
+        .filter(|s| !s.is_empty() && s.as_str() != slug && bots::slugify(s) == s.as_str())
+        .filter_map(|s| {
+            let b = bots::load(s).ok()?;
+            Some(Peer {
+                slug: s.clone(),
+                name: b.name,
+            })
         })
-        .collect();
+        .collect()
+}
+
+pub fn write_peers(slug: &str, peers: &[Peer]) -> Result<()> {
     std::fs::create_dir_all(bots::dir(slug).join(".opencode"))?;
     let path = peers_path(slug);
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&peers)?)?;
+    std::fs::write(&tmp, serde_json::to_vec_pretty(peers)?)?;
     std::fs::rename(tmp, &path)?;
     Ok(())
 }
 
 /// The "# Other bots" part of a bot's system prompt: who runs beside it, what each is for,
 /// and how to message them. Empty when the bot has no peers.
-pub fn section(me: &str) -> String {
-    let peers: Vec<_> = bots::list().into_iter().filter(|(s, _)| s != me).collect();
+pub fn section(peers: &[Peer]) -> String {
     if peers.is_empty() {
         return String::new();
     }
     let mut out = String::from(
-        "\n# Other bots\n\nThese bots run on this machine beside you, each in its own folder \
-         with its own memory. To ask one for something, or to hand something over, tell it:\n\
+        "\n# Other bots\n\nYou can message the bots listed below. Each has its own folder \
+         and memory. To ask one for something, or to hand something over, tell it:\n\
          \n    dumbot tell <slug> <message>\n\nThe message is handed to that bot's next run: \
          it wakes within a minute when it's idle, and gets it on the run after the one it's \
-         working on when it isn't. Messages to you arrive the same way, at the top of your \
-         run; answer with `dumbot tell` too. Keep each message short and self-contained — the \
-         other bot knows nothing of this run.\n\n",
+         working on when it isn't. A bot can reply only if you're also on its list. Keep each \
+         message short and self-contained — the other bot knows nothing of this run.\n\n",
     );
-    for (slug, b) in &peers {
-        out.push_str(&format!("- **{}** (`{slug}`): {}\n", b.name, purpose(slug)));
+    for Peer { slug, name } in peers {
+        out.push_str(&format!("- **{name}** (`{slug}`): {}\n", purpose(slug)));
     }
     out
 }
@@ -143,22 +145,24 @@ pub fn cli(args: &[String]) -> Result<()> {
         // against the bots dumBot wrote down before this run, and leave the message in
         // the outbox for the app (or the server) to deliver.
         Some(me) => {
-            let peers: Vec<Peer> = std::fs::read(peers_path(&me))
+            let allowed = bots::load(&me)?.peers;
+            let mut peers: Vec<Peer> = std::fs::read(peers_path(&me))
                 .ok()
                 .and_then(|raw| serde_json::from_slice(&raw).ok())
                 .unwrap_or_default();
-            let Some(name) = peers.iter().find(|p| p.slug == to).map(|p| p.name.clone()) else {
+            peers.retain(|p| allowed.contains(&p.slug));
+            let Some(Peer { name, .. }) = peers.iter().find(|p| p.slug == to) else {
                 let have = peers
                     .iter()
                     .map(|p| format!("{} ({})", p.name, p.slug))
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(anyhow!(
-                    "no bot called {bot:?}{}",
+                    "{bot:?} isn't on your messaging list{}",
                     if have.is_empty() {
-                        " (there are no other bots on this machine)".into()
+                        "; no peers are configured for this run".into()
                     } else {
-                        format!("; there are: {have}")
+                        format!("; you can message: {have}")
                     }
                 ));
             };
@@ -202,12 +206,13 @@ fn queue(me: &str, to: &str, text: &str) -> Result<()> {
 
 /// Moves every bot's outbox messages into their targets' inboxes, waking each target soon.
 /// The app's scan and the server's tick run this every few seconds, wherever the bots live.
-/// A message to a bot that's gone is returned to the sender's inbox instead.
+/// Messages to unconfigured or unavailable peers are returned to the sender's inbox.
 pub fn deliver() -> Result<()> {
     let now = bots::now();
     let mut problems = Vec::new();
-    for (from, _) in bots::list() {
-        let dir = bots::dir(&from).join(OUTBOX);
+    let all = bots::list();
+    for (from, bot) in &all {
+        let dir = bots::dir(from).join(OUTBOX);
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -223,10 +228,11 @@ pub fn deliver() -> Result<()> {
                 .ok()
                 .and_then(|raw| serde_json::from_slice::<Outgoing>(&raw).ok());
             let res = match msg {
-                Some(m) if bots::dir(&m.to).join("bot.json").exists() => {
-                    deliver_to(&m.to, Some(&from), &m.text, now)
+                Some(m) if &m.to == from || !bot.peers.contains(&m.to) => {
+                    bounce(from, &m.to, "it isn't on your messaging list", now)
                 }
-                Some(m) => bounce(&from, &m.to, now),
+                Some(m) if all.contains_key(&m.to) => deliver_to(&m.to, Some(from), &m.text, now),
+                Some(m) => bounce(from, &m.to, "there's no bot by that name here", now),
                 // Unreadable: nothing to deliver.
                 None => Ok(()),
             };
@@ -246,11 +252,11 @@ pub fn deliver() -> Result<()> {
 }
 
 /// Returns an undeliverable message to its sender, so its next run knows it didn't arrive.
-fn bounce(from: &str, to: &str, now: i64) -> Result<()> {
+fn bounce(from: &str, to: &str, reason: &str, now: i64) -> Result<()> {
     deliver_to(
         from,
         Some("dumbot"),
-        &format!("couldn't deliver your message to {to:?}: there's no bot by that name here"),
+        &format!("couldn't deliver your message to {to:?}: {reason}"),
         now,
     )
 }
@@ -355,6 +361,10 @@ mod tests {
         sandbox(|| {
             bots::create("Alpha", "Test bot A.").unwrap();
             bots::create("Beta", "Test bot B.").unwrap();
+            bots::update("alpha", |b| {
+                b.peers.insert("beta".into());
+            })
+            .unwrap();
             // What a bot's container writes, not being able to see Beta's folder.
             queue("alpha", "beta", "please sum up the morning mail").unwrap();
             deliver().unwrap();
@@ -391,12 +401,16 @@ mod tests {
     fn a_message_to_a_bot_that_isnt_there_comes_back() {
         sandbox(|| {
             bots::create("Alpha", "Test bot A.").unwrap();
+            bots::update("alpha", |b| {
+                b.peers.insert("ghost".into());
+            })
+            .unwrap();
             queue("alpha", "ghost", "anyone there?").unwrap();
             deliver().unwrap();
             let got = take("alpha");
             assert_eq!(got.len(), 1);
             assert_eq!(got[0].from.as_deref(), Some("dumbot"));
-            assert!(got[0].text.contains("ghost"));
+            assert!(got[0].text.contains("there's no bot by that name here"));
         });
     }
 
@@ -405,8 +419,13 @@ mod tests {
         sandbox(|| {
             bots::create("Alpha", "Test bot A.").unwrap();
             bots::create("Beta", "Test bot B.").unwrap();
-            // What the container looks like to Alpha: it knows only its peers file.
-            write_peers("alpha").unwrap();
+            bots::create("Gamma", "Test bot C.").unwrap();
+            let alpha = bots::update("alpha", |b| {
+                b.peers.insert("beta".into());
+            })
+            .unwrap();
+            // Write the peer names the CLI would see inside Alpha's container.
+            write_peers("alpha", &peers("alpha", &alpha)).unwrap();
             unsafe { std::env::set_var("DUMBOT_BOT", "alpha") };
             cli(&["beta".into(), "how many PRs are waiting?".into()]).unwrap();
             // Nothing reached Beta directly: the message waits in Alpha's outbox.
@@ -419,8 +438,8 @@ mod tests {
                     text: "how many PRs are waiting?".into(),
                 }]
             );
-            // A name that isn't a bot is refused right there, with the bots listed.
-            let err = cli(&["ghost".into(), "hello?".into()]).unwrap_err();
+            // An unconfigured bot is refused, with only configured peers listed.
+            let err = cli(&["gamma".into(), "hello?".into()]).unwrap_err();
             assert!(format!("{err:#}").contains("Beta (beta)"));
         });
     }
@@ -429,8 +448,6 @@ mod tests {
     fn telling_from_the_host_delivers_at_once() {
         sandbox(|| {
             bots::create("Beta", "Test bot B.").unwrap();
-            // A bot with no peers gets no section at all.
-            assert!(section("beta").is_empty());
             cli(&["beta".into(), "the word is PELICAN".into()]).unwrap();
             let got = take("beta");
             assert_eq!(
@@ -472,26 +489,50 @@ mod tests {
     }
 
     #[test]
-    fn the_peers_section_lists_the_other_bots_and_their_purposes() {
+    fn a_run_lists_only_configured_peers_and_their_purposes() {
         sandbox(|| {
             bots::create("Alpha", "Sorts the inbox every morning.").unwrap();
             bots::create("Beta", "Watches the PR queue.").unwrap();
-            write_peers("alpha").unwrap();
-            let for_alpha = section("alpha");
-            assert!(for_alpha.contains("Beta"));
-            assert!(for_alpha.contains("`beta`"));
-            assert!(for_alpha.contains("Watches the PR queue."));
-            assert!(!for_alpha.contains("Sorts the inbox"));
-            // What the container's `dumbot tell` checks against.
+            bots::create("Gamma", "Checks the build logs.").unwrap();
+            let prompt = bots::dir("alpha").join(".opencode/agents/dumbot.md");
+            bots::prepare("alpha", &bots::load("alpha").unwrap()).unwrap();
+            assert!(
+                !std::fs::read_to_string(&prompt)
+                    .unwrap()
+                    .contains("# Other bots")
+            );
+
+            crate::api::handle(
+                crate::api::Request::UpdateBot {
+                    slug: "alpha".into(),
+                    change: crate::api::Change::Peers(["beta".into()].into()),
+                },
+                &|_| {},
+            )
+            .unwrap();
+            bots::prepare("alpha", &bots::load("alpha").unwrap()).unwrap();
+            let for_alpha = std::fs::read_to_string(&prompt).unwrap();
+            assert!(for_alpha.contains("**Beta** (`beta`): Watches the PR queue."));
+            assert!(!for_alpha.contains("Checks the build logs."));
             let peers: Vec<Peer> =
                 serde_json::from_slice(&std::fs::read(peers_path("alpha")).unwrap()).unwrap();
             assert_eq!(peers.len(), 1);
-            assert_eq!(
-                (peers[0].slug.as_str(), peers[0].name.as_str()),
-                ("beta", "Beta")
+            assert_eq!(peers[0].slug, "beta");
+
+            // A message queued before removing the peer can't get through afterward.
+            queue("alpha", "beta", "old message").unwrap();
+            let alpha = bots::update("alpha", |b| b.peers.clear()).unwrap();
+            deliver().unwrap();
+            assert!(take("beta").is_empty());
+            assert_eq!(bots::load("beta").unwrap().next_run, None);
+
+            bots::prepare("alpha", &alpha).unwrap();
+            assert!(
+                !std::fs::read_to_string(prompt)
+                    .unwrap()
+                    .contains("# Other bots")
             );
-            // A lone bot gets no section at all.
-            assert!(!section("beta").contains("Watches the PR queue"));
+            assert_eq!(std::fs::read_to_string(peers_path("alpha")).unwrap(), "[]");
         });
     }
 

@@ -150,21 +150,6 @@ pub(super) fn agent_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
 
-    let mut options = vec![ComboboxOption::new("", "Default model")];
-    options.extend(s.models.iter().cloned());
-    let current = known(&options, bot.model.as_ref());
-    let model = Combobox::new("bot-model", &s.model_combo, &options, |s: &mut App| {
-        &mut s.model_combo
-    })
-    .label("Model")
-    .current(current.as_deref())
-    .search_placeholder("Search models")
-    .width(240.0)
-    .max_height(320.0)
-    .placement(rune_kit::Placement::TopStart)
-    .disabled(s.models.is_empty())
-    .on_choose(|s: &mut App, id: &str, _: &mut Tx| s.choose_bot_model(id))
-    .build(k, layer);
     let model_row = row()
         .w_full()
         .gap(8.0)
@@ -174,7 +159,7 @@ pub(super) fn agent_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted),
         )
-        .child(model);
+        .child(model_picker(s, k, layer, Some(bot)));
     let mut actions = row().gap(6.0).items_center().child(row().grow(1.0));
     if id.is_some() {
         actions = actions.child(

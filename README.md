@@ -97,11 +97,10 @@ from source into `~/.local/bin`.
   app runs; on a server, on its own port, at the address `dumbot server url` shows
   (`dumbot server tunnel` sets it to the tunnel's). Deleting `artifacts.key` in dumBot's
   data folder revokes every link.
-- **Bots can message each other**: every bot's system prompt lists the other bots on the
-  machine and what each is for (the Purpose in its AGENTS.md). `dumbot tell <bot> <message>`
-  — run by a bot, or by you — hands the message to that bot's next run, and an idle bot
-  wakes for it within a minute; a busy one gets it on its next. Bots answer the same way.
-  Nothing else is shared: folders, files and variables stay each bot's own.
+- **Bot messaging is opt-in**: in a bot's **••• › Bot messaging…**, choose which bots it can
+  message. Only those bots and their purposes appear in its system prompt on each new run.
+  For two-way messaging, enable each bot in the other's settings. Folders, files and variables
+  stay each bot's own.
 - A default model (bottom of the sidebar) and a model per bot. Changing either also switches
   the bot's latest run, so a run that's working or that you message next uses it.
 
@@ -330,13 +329,12 @@ A bot whose last run is still working (or waiting on its subagents) waits for it
 On this computer, bots only wake while the app is running; times missed while it was closed
 run once when it next starts. A server wakes its bots whether or not the app is open.
 
-Bots also message each other. Each bot's prompt lists its peers with their purposes, and
-`dumbot tell <bot> <message>` delivers into the target's inbox: every run starts with the
-messages waiting for it, and a told bot wakes within a minute when it's idle (a busy one
-gets the message on its next run). From inside a container — where a bot can only write its
-own folder — the message waits in its `outbox/` for the app or the server to move it; from
-your terminal it's delivered at once. Replies come back the same way, so a bot that asked
-for something hears the answer on its next run.
+A bot can use `dumbot tell <bot> <message>` with its configured peers. The `peers` field in
+its `bot.json` is a list of bot slugs (for example, `"peers": ["inbox-triage"]`) and defaults
+to empty. Each run starts with the messages waiting for it. An idle bot wakes within a
+minute; a busy one gets the message on its next run. From inside a container the message
+waits in its `outbox/` for the app or server to move it. From your terminal you can tell
+any bot, and the message goes to its inbox at once.
 
 ## Containers
 
