@@ -8,7 +8,7 @@
 //!   schedule through `dumbot wake`, never by editing it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -302,6 +302,70 @@ pub fn files(slug: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Whether an entry from [`files`] is a real file in the bot's folder that the user can edit
+/// (as opposed to generated listings like "Published" or "files/ (uploaded)").
+pub fn is_editable(rel: &str) -> bool {
+    rel != "Published" && rel != format!("{UPLOADS}/ (uploaded)") && editable_path(rel).is_ok()
+}
+
+fn editable_path(rel: &str) -> Result<()> {
+    let mut comps = Path::new(rel).components();
+    let Some(first) = comps.next() else {
+        return Err(anyhow!("empty path"));
+    };
+    if !matches!(first, Component::Normal(_)) || comps.any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(anyhow!("{rel:?} isn't inside the bot's folder"));
+    }
+    if first.as_os_str() == ".git"
+        || matches!(
+            rel,
+            "bot.json" | "published.json" | ".opencode/opencode.json"
+        )
+        || managed(rel)
+    {
+        return Err(anyhow!("{rel} is managed by dumBot and can't be edited"));
+    }
+    Ok(())
+}
+
+fn resolve_file(slug: &str, rel: &str) -> Result<PathBuf> {
+    editable_path(rel)?;
+    let root = dir(slug);
+    if !root.join("bot.json").exists() {
+        return Err(anyhow!("no bot {slug:?}"));
+    }
+    let root_canon = root
+        .canonicalize()
+        .with_context(|| format!("read {}", root.display()))?;
+    let full = root.join(rel);
+    let mut check = full.as_path();
+    while !check.exists() {
+        check = check
+            .parent()
+            .ok_or_else(|| anyhow!("{rel:?} isn't inside the bot's folder"))?;
+    }
+    if !check.canonicalize()?.starts_with(&root_canon) {
+        return Err(anyhow!("{rel:?} isn't inside the bot's folder"));
+    }
+    Ok(full)
+}
+
+/// Reads the raw contents of an editable file in a bot's folder.
+pub fn read_file(slug: &str, rel: &str) -> Result<String> {
+    let path = resolve_file(slug, rel)?;
+    std::fs::read_to_string(&path).with_context(|| format!("read {rel}"))
+}
+
+/// Writes the raw contents of an editable file in a bot's folder, preserving existing
+/// permissions (such as executable scripts).
+pub fn save_file(slug: &str, rel: &str, content: &str) -> Result<()> {
+    let path = resolve_file(slug, rel)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, content).with_context(|| format!("write {rel}"))
+}
+
 /// The files the user uploaded, as a markdown list with sizes.
 fn uploads(root: &Path) -> Option<String> {
     fn walk(root: &Path, at: &Path, out: &mut Vec<String>) {
@@ -588,5 +652,66 @@ mod tests {
         assert_eq!(total.output, 5);
         assert!((total.cost - 0.10).abs() < 1e-9);
         assert_eq!(bot.runs[0].usage.as_ref().unwrap().cost, 0.10);
+    }
+
+    #[test]
+    fn edit_bot_files() {
+        let _data_dir = store::DATA_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("dumbot-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // SAFETY: only points the data folder at a temporary one for this test.
+        unsafe {
+            std::env::set_var("DUMBOT_DATA_DIR", &tmp);
+        }
+
+        let slug = create("Edit Test", "Test editing files").unwrap();
+        let root = dir(&slug);
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("memory/notes.md"), "# Notes\n").unwrap();
+        let script = root.join("scripts/run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Read and save markdown and script files.
+        assert!(read_file(&slug, "AGENTS.md").unwrap().contains("Edit Test"));
+        save_file(&slug, "memory/notes.md", "# Updated\n\nEdited by user.\n").unwrap();
+        assert_eq!(
+            read_file(&slug, "memory/notes.md").unwrap(),
+            "# Updated\n\nEdited by user.\n"
+        );
+        assert_eq!(
+            read_file(&slug, "scripts/run.sh").unwrap(),
+            "#!/bin/sh\necho hi\n"
+        );
+        save_file(&slug, "scripts/run.sh", "#!/bin/sh\necho bye\n").unwrap();
+        assert_eq!(
+            read_file(&slug, "scripts/run.sh").unwrap(),
+            "#!/bin/sh\necho bye\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&script).unwrap().permissions().mode() & 0o111,
+                0o111
+            );
+        }
+
+        // Reject managed, internal, synthetic, and traversal paths.
+        assert!(!is_editable("Published"));
+        assert!(!is_editable("files/ (uploaded)"));
+        assert!(save_file(&slug, "bot.json", "{}").is_err());
+        assert!(save_file(&slug, ".opencode/agents/dumbot.md", "nope").is_err());
+        assert!(save_file(&slug, ".git/config", "nope").is_err());
+        assert!(save_file(&slug, "../escape.md", "nope").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

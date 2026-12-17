@@ -34,6 +34,15 @@ pub enum Request {
     Files {
         slug: String,
     },
+    ReadFile {
+        slug: String,
+        path: String,
+    },
+    SaveFile {
+        slug: String,
+        path: String,
+        content: String,
+    },
     Create {
         name: String,
         purpose: String,
@@ -403,6 +412,12 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
             })
         }
         Request::Files { slug } => to(bots::files(&slug)),
+        Request::ReadFile { slug, path } => to(bots::read_file(&slug, &path)?),
+        Request::SaveFile {
+            slug,
+            path,
+            content,
+        } => to(bots::save_file(&slug, &path, &content)?),
         Request::Create { name, purpose } => to(bots::create(&name, &purpose)?),
         Request::Delete { slug } => to(bots::delete(&slug)?),
         Request::UpdateBot { slug, change } => {

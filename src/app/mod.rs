@@ -156,6 +156,21 @@ struct SandboxEdit {
     servers: Vec<(String, Option<String>)>,
 }
 
+/// A bot's file currently open in the inline editor.
+struct FileEdit {
+    slug: String,
+    path: String,
+    original: String,
+    edit: TextEdit,
+    saving: bool,
+}
+
+impl FileEdit {
+    fn dirty(&self) -> bool {
+        self.edit.text != self.original
+    }
+}
+
 /// How long an idle container stays unpaused, in seconds.
 const PAUSE_AFTER_SECS: f64 = 60.0;
 /// How often issues are checked, in seconds.
@@ -211,6 +226,7 @@ struct App {
     /// The selected bot's markdown files and the one shown.
     files: Vec<(String, String)>,
     file: Option<String>,
+    file_edit: Option<FileEdit>,
     /// Sessions the agent is working in.
     active: HashSet<String>,
     active_inflight: bool,
@@ -293,6 +309,7 @@ fn init() -> App {
         selected: None,
         files: Vec::new(),
         file: None,
+        file_edit: None,
         active: HashSet::new(),
         active_inflight: false,
         starting: HashSet::new(),
@@ -453,6 +470,7 @@ impl App {
         self.selected = Some(slug.to_string());
         self.run = None;
         self.file = None;
+        self.file_edit = None;
         self.composer = TextEdit::new("");
         self.next_chat_poll = 0.0;
         self.reload_files();
@@ -491,6 +509,85 @@ impl App {
         {
             self.file = self.files.first().map(|f| f.0.clone());
         }
+    }
+
+    fn edit_file(&mut self, path: String) {
+        let Some(slug) = self.selected.clone() else {
+            return;
+        };
+        let backend = self.backend.clone();
+        self.bg(
+            move || {
+                let res = backend.call::<String>(Request::ReadFile {
+                    slug: slug.clone(),
+                    path: path.clone(),
+                });
+                (slug, path, res)
+            },
+            |s, (slug, path, res), _| match res {
+                Ok(content) => {
+                    if s.selected.as_ref() == Some(&slug) && s.file.as_ref() == Some(&path) {
+                        let mut edit = TextEdit::new(content.clone());
+                        edit.focused = true;
+                        s.file_edit = Some(FileEdit {
+                            slug,
+                            path,
+                            original: content,
+                            edit,
+                            saving: false,
+                        });
+                    }
+                }
+                Err(e) => s.notify(format!("Couldn't open {path}: {e:#}"), true),
+            },
+        );
+    }
+
+    fn save_file(&mut self) {
+        let Some(fe) = &mut self.file_edit else {
+            return;
+        };
+        if fe.saving {
+            return;
+        }
+        fe.saving = true;
+        let (slug, path, content) = (fe.slug.clone(), fe.path.clone(), fe.edit.text.clone());
+        let backend = self.backend.clone();
+        self.bg(
+            move || {
+                let res = backend.call::<()>(Request::SaveFile {
+                    slug: slug.clone(),
+                    path: path.clone(),
+                    content,
+                });
+                (slug, path, res)
+            },
+            |s, (slug, path, res), _| match res {
+                Ok(()) => {
+                    if s.file_edit
+                        .as_ref()
+                        .is_some_and(|e| e.slug == slug && e.path == path)
+                    {
+                        s.file_edit = None;
+                    }
+                    s.reload_files();
+                    s.notify(format!("Saved {path}"), false);
+                }
+                Err(e) => {
+                    if let Some(fe) = &mut s.file_edit
+                        && fe.slug == slug
+                        && fe.path == path
+                    {
+                        fe.saving = false;
+                    }
+                    s.notify(format!("Couldn't save {path}: {e:#}"), true);
+                }
+            },
+        );
+    }
+
+    fn cancel_file_edit(&mut self) {
+        self.file_edit = None;
     }
 
     /// Re-reads every bot: at once from disk, or soon from the server.
@@ -1425,6 +1522,7 @@ impl App {
         self.selected = None;
         self.files.clear();
         self.file = None;
+        self.file_edit = None;
         self.run = None;
         self.containers.clear();
         self.active.clear();
@@ -1744,6 +1842,10 @@ fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
     if ev.is_command('n') {
         s.new_bot = Some(new_bot_edits());
+        return true;
+    }
+    if ev.is_command('s') && s.file_edit.is_some() {
+        s.save_file();
         return true;
     }
     false
@@ -2227,7 +2329,12 @@ fn main_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         .color(k.c.text_base)
                         .truncate(),
                 )
-                .on_press(move |s: &mut App| s.file = Some(p.clone()))
+                .on_press(move |s: &mut App| {
+                    if s.file.as_ref() != Some(&p) {
+                        s.file = Some(p.clone());
+                        s.file_edit = None;
+                    }
+                })
                 .key(format!("file/{path}")),
         );
     }
@@ -2239,28 +2346,92 @@ fn main_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             stick_bottom: false,
         })
         .child(items.padding(8.0));
+    let editing = s
+        .file_edit
+        .as_ref()
+        .filter(|e| Some(&e.slug) == s.selected.as_ref() && Some(&e.path) == s.file.as_ref());
     let body = s
         .file
         .as_ref()
         .and_then(|f| s.files.iter().find(|x| &x.0 == f))
         .map_or(String::new(), |f| f.1.clone());
-    let viewer = col()
-        .grow(1.0)
-        .h_full()
-        .min_w(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(
-            col().w_full().padding(20.0).child(
-                Markdown::new(body)
-                    .selectable(true)
-                    .on_link_tx(|_s: &mut App, url, tx| {
-                        let _ = tx.open_url(url);
-                    })
+    let mut viewer = col().grow(1.0).h_full().min_w(0.0).min_h(0.0);
+    if let Some(path) = &s.file {
+        let mut bar = row()
+            .w_full()
+            .px(20.0)
+            .py(8.0)
+            .gap(8.0)
+            .items_center()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+            .child(
+                text(path.clone())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .truncate(),
+            );
+        if editing.is_some_and(FileEdit::dirty) {
+            bar = bar.child(text("· unsaved").font(k.ty.small).color(k.c.text_faint));
+        }
+        bar = bar.child(row().grow(1.0));
+        if let Some(fe) = editing {
+            bar = bar
+                .child(
+                    small("Cancel", ButtonVariant::Ghost)
+                        .disabled(fe.saving)
+                        .on_press(|s: &mut App| s.cancel_file_edit())
+                        .build(k),
+                )
+                .child(
+                    small(
+                        if fe.saving { "Saving…" } else { "Save" },
+                        ButtonVariant::Contrast,
+                    )
+                    .disabled(fe.saving)
+                    .on_press(|s: &mut App| s.save_file())
                     .build(k),
-            ),
-        );
+                );
+        } else if bots::is_editable(path) {
+            let p = path.clone();
+            bar = bar.child(
+                small("Edit", ButtonVariant::Outline)
+                    .on_press(move |s: &mut App| s.edit_file(p.clone()))
+                    .build(k),
+            );
+        }
+        viewer = viewer.child(bar);
+    }
+    let content = if let Some(fe) = editing {
+        col().w_full().padding(16.0).child(
+            TextArea::new(&fe.edit)
+                .plain()
+                .width(None)
+                .rows(24)
+                .line_home_end(true)
+                .disabled(fe.saving)
+                .on_edit(|s: &mut App| &mut s.file_edit.as_mut().expect("editing file").edit)
+                .build(k),
+        )
+    } else {
+        col().w_full().padding(20.0).child(
+            Markdown::new(body)
+                .selectable(true)
+                .on_link_tx(|_s: &mut App, url, tx| {
+                    let _ = tx.open_url(url);
+                })
+                .build(k),
+        )
+    };
+    let viewer = viewer.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(content),
+    );
     let drop_slug = slug.clone();
     let delete = small("Delete bot", ButtonVariant::GhostFaint)
         .on_press(move |s: &mut App| s.confirm = Some(Confirm::Delete(slug.clone())))
