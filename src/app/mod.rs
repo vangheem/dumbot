@@ -20,7 +20,7 @@ use crate::bots::{self, Bot, Run};
 use crate::opencode::{Entry, Snapshot};
 use crate::remote::{self, Server};
 use crate::store::{ModelRef, Store};
-use crate::{appbundle, container, env, mcp, opencode, schedule, update};
+use crate::{appbundle, artifacts, container, env, mcp, opencode, schedule, update};
 
 mod agent;
 mod dialogs;
@@ -46,6 +46,7 @@ enum Confirm {
 enum Tab {
     Files,
     Schedule,
+    Apps,
 }
 
 /// The "Add a wake-up" form.
@@ -227,6 +228,8 @@ struct App {
     files: Vec<(String, String)>,
     file: Option<String>,
     file_edit: Option<FileEdit>,
+    /// The selected bot's published apps.
+    apps: Vec<artifacts::App>,
     /// Sessions the agent is working in.
     active: HashSet<String>,
     active_inflight: bool,
@@ -310,6 +313,7 @@ fn init() -> App {
         files: Vec::new(),
         file: None,
         file_edit: None,
+        apps: Vec::new(),
         active: HashSet::new(),
         active_inflight: false,
         starting: HashSet::new(),
@@ -479,6 +483,7 @@ impl App {
     fn reload_files(&mut self) {
         let Some(slug) = self.selected.clone() else {
             self.files.clear();
+            self.apps.clear();
             return;
         };
         let backend = self.backend.clone();
@@ -486,13 +491,19 @@ impl App {
             move || {
                 let files =
                     backend.call::<Vec<(String, String)>>(Request::Files { slug: slug.clone() });
-                (slug, files)
+                let apps =
+                    backend.call::<Vec<artifacts::App>>(Request::Apps { slug: slug.clone() });
+                (slug, files, apps)
             },
-            |s, (slug, res), _| {
-                if let Ok(files) = res
-                    && s.selected.as_ref() == Some(&slug)
-                {
+            |s, (slug, files, apps), _| {
+                if s.selected.as_ref() != Some(&slug) {
+                    return;
+                }
+                if let Ok(files) = files {
                     s.set_files(files);
+                }
+                if let Ok(apps) = apps {
+                    s.apps = apps;
                 }
             },
         );
@@ -1523,6 +1534,7 @@ impl App {
         self.files.clear();
         self.file = None;
         self.file_edit = None;
+        self.apps.clear();
         self.run = None;
         self.containers.clear();
         self.active.clear();
@@ -2459,12 +2471,21 @@ fn main_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                         &[
                             "Files".to_string(),
                             format!("Schedule ({})", schedule::items(bot).len()),
+                            "Apps".to_string(),
                         ],
-                        Some((s.tab == Tab::Schedule) as usize),
+                        Some(match s.tab {
+                            Tab::Files => 0,
+                            Tab::Schedule => 1,
+                            Tab::Apps => 2,
+                        }),
                     )
-                    .width(Some(260.0))
+                    .width(Some(340.0))
                     .on_pick(|s: &mut App, i, _: &mut Tx| {
-                        s.tab = if i == 1 { Tab::Schedule } else { Tab::Files }
+                        s.tab = match i {
+                            0 => Tab::Files,
+                            1 => Tab::Schedule,
+                            _ => Tab::Apps,
+                        }
                     })
                     .build(k),
                 ),
@@ -2482,7 +2503,84 @@ fn main_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .child(list)
                 .child(viewer),
             Tab::Schedule => schedule_pane(s, k, layer, bot),
+            Tab::Apps => apps_pane(s, k),
         })
+}
+
+/// The bot's published apps, with links to open them.
+fn apps_pane(s: &App, k: &Kit) -> El {
+    let heading = |t: &str| {
+        text(t.to_string())
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+    };
+    let mut list = col().w_full().gap(8.0);
+    if s.apps.is_empty() {
+        list = list.child(
+            text("No apps yet. The bot publishes pages and apps with `dumbot publish`.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+    for (i, app) in s.apps.iter().enumerate() {
+        let path = format!("artifacts/{}", app.path);
+        let title = if app.title.is_empty() {
+            path.clone()
+        } else {
+            app.title.clone()
+        };
+        let mut info = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(title).font(k.ty.ui_medium).color(k.c.text_base).wrap());
+        if !app.title.is_empty() {
+            info = info.child(text(path).font(k.ty.small).color(k.c.text_faint).wrap());
+        }
+        let url = app.url.clone();
+        list = list.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(12.0)
+                .items_center()
+                .radius(8.0)
+                .fill(k.c.layer_01)
+                .child(info)
+                .child(
+                    small("Open", ButtonVariant::Outline)
+                        .on_press_tx(move |_: &mut App, tx| {
+                            let _ = tx.open_url(&url);
+                        })
+                        .build(k),
+                )
+                .key(format!("app/{i}")),
+        );
+    }
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col()
+                .w_full()
+                .max_w(720.0)
+                .padding(20.0)
+                .gap(16.0)
+                .child(heading("Apps"))
+                .child(
+                    text("Pages and apps the bot publishes, ready to open in your browser.")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .wrap(),
+                )
+                .child(list),
+        )
 }
 
 /// The bot's wake-ups, one item each, and the form to add one.

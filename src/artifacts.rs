@@ -107,13 +107,23 @@ pub fn runtime(slug: &str) -> Result<Runtime> {
     })
 }
 
-/// What a bot published, shown to the user (in its Files) with links to open it.
+/// What a bot published, shown to the user with links to open it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Published {
     /// Under the bot's artifacts, "" for all of them.
     pub path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+}
+
+/// An app listed in a bot's Apps tab: a published file or folder and its link.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct App {
+    /// Under the bot's artifacts, "" for all of them.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    pub url: String,
 }
 
 fn published_path(slug: &str) -> PathBuf {
@@ -153,26 +163,24 @@ fn link(rt: &Runtime, slug: &str, rel: &str) -> String {
     )
 }
 
-/// The bot's published artifacts as a markdown list of links, if it has any.
-pub fn published_markdown(slug: &str) -> Option<String> {
-    let rt = runtime(slug).ok()?;
-    let items: Vec<String> = published(slug)
+/// The bot's published apps, with links to open them.
+pub fn apps(slug: &str) -> Vec<App> {
+    let Ok(rt) = runtime(slug) else {
+        return Vec::new();
+    };
+    published(slug)
         .into_iter()
         .filter(|p| dir(slug).join(&p.path).exists())
-        .map(|p| {
-            let name = if p.title.is_empty() {
-                format!("artifacts/{}", p.path)
-            } else {
-                p.title.clone()
-            };
-            format!("- [{name}]({})", link(&rt, slug, &p.path))
+        .map(|p| App {
+            url: link(&rt, slug, &p.path),
+            path: p.path,
+            title: p.title,
         })
-        .collect();
-    (!items.is_empty()).then(|| items.join("\n") + "\n")
+        .collect()
 }
 
 /// `dumbot publish <bot> <path> [--title TEXT] [--remove]`: lists a file or folder under the
-/// bot's `artifacts/` with the bot's published things (so the user finds it in the app) and
+/// bot's `artifacts/` among the bot's apps (so the user finds it in the Apps tab) and
 /// prints its link, which opens that file's folder (or that folder) and everything in it.
 pub fn publish(args: &[String]) -> Result<()> {
     const USAGE: &str =
@@ -586,13 +594,17 @@ mod tests {
             "Report".into(),
         ])
         .unwrap();
-        let md = published_markdown(slug).unwrap();
+        let list = apps(slug);
         assert_eq!(
-            md,
-            format!("- [Report](http://127.0.0.1:{LOCAL_PORT}/a/art-bot/{key}/report/)\n")
+            list,
+            vec![App {
+                path: "report".into(),
+                title: "Report".into(),
+                url: format!("http://127.0.0.1:{LOCAL_PORT}/a/art-bot/{key}/report/"),
+            }]
         );
         publish(&[slug.into(), "report".into(), "--remove".into()]).unwrap();
-        assert!(published_markdown(slug).is_none());
+        assert!(apps(slug).is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

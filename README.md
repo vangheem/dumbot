@@ -87,8 +87,8 @@ from source into `~/.local/bin`.
   the bot's `files/`, wherever it runs, for it to use and refer to; the Files tab lists them.
 - **Artifacts**: bots publish pages (HTML with its CSS and scripts, or Markdown, shown
   rendered) from their `artifacts/` folder with `dumbot publish <bot> <path>`, and give you
-  the link. Each link carries a key that opens one folder and everything in it, and nothing
-  else. A page can have a backend: `dumbot serve <bot> todo/api --port 8123 -- <command>`
+  the link. Each bot's **Apps** tab lists what it published, with a button to open each
+  one. Each link carries a key that opens one folder and everything in it, and nothing else. A page can have a backend: `dumbot serve <bot> todo/api --port 8123 -- <command>`
   sends requests for `artifacts/todo/api/…` to that port in the bot's container, starting
   the command whenever nothing listens there, so artifacts can be little apps that keep
   data. Pages aren't sandboxed: they share the server's address and storage, and their

@@ -34,6 +34,10 @@ pub enum Request {
     Files {
         slug: String,
     },
+    /// The bot's published apps, with links to open them.
+    Apps {
+        slug: String,
+    },
     ReadFile {
         slug: String,
         path: String,
@@ -216,6 +220,7 @@ impl Backend {
                     Request::StartRun { .. } => (Duration::from_secs(30 * 60), Resend::No),
                     Request::Status
                     | Request::Files { .. }
+                    | Request::Apps { .. }
                     | Request::Instructions
                     | Request::Env
                     | Request::BotMcp
@@ -412,6 +417,7 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
             })
         }
         Request::Files { slug } => to(bots::files(&slug)),
+        Request::Apps { slug } => to(crate::artifacts::apps(&slug)),
         Request::ReadFile { slug, path } => to(bots::read_file(&slug, &path)?),
         Request::SaveFile {
             slug,

@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use dumbot::api::{self, Backend, Change, Request, SessionAction};
+use dumbot::artifacts;
 use dumbot::bots::{self, Bot};
 use dumbot::opencode::{self, Entry, Queued, Snapshot};
 use dumbot::remote::{self, Server};
@@ -43,6 +44,7 @@ enum Tab {
     Run,
     Files,
     Schedule,
+    Apps,
 }
 
 /// Pairing with a server: the address typed in, and the code to approve once it asked.
@@ -90,6 +92,8 @@ struct App {
     files: Vec<(String, String)>,
     file: Option<String>,
     file_edit: Option<FileEdit>,
+    /// The open bot's published apps.
+    apps: Vec<artifacts::App>,
     /// The run shown; the bot's latest when unset.
     run: Option<String>,
     chats: HashMap<String, Snapshot>,
@@ -198,6 +202,7 @@ fn init() -> App {
         files: Vec::new(),
         file: None,
         file_edit: None,
+        apps: Vec::new(),
         run: None,
         chats: HashMap::new(),
         chat_error: None,
@@ -301,6 +306,7 @@ impl App {
         self.file = None;
         self.file_edit = None;
         self.files.clear();
+        self.apps.clear();
         self.chat_error = None;
         self.chat_inflight = None;
         self.files_error = None;
@@ -340,13 +346,18 @@ impl App {
             move || {
                 let files =
                     backend.call::<Vec<(String, String)>>(Request::Files { slug: slug.clone() });
-                (slug, files)
+                let apps =
+                    backend.call::<Vec<artifacts::App>>(Request::Apps { slug: slug.clone() });
+                (slug, files, apps)
             },
-            |s, (slug, res), _| {
+            |s, (slug, files, apps), _| {
                 if s.selected() != Some(slug.as_str()) {
                     return;
                 }
-                let files = match res {
+                if let Ok(apps) = apps {
+                    s.apps = apps;
+                }
+                let files = match files {
                     Ok(files) => files,
                     Err(e) => {
                         s.files_error = Some(format!("{e:#}"));
@@ -1511,12 +1522,20 @@ fn bot_screen(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
     let delete = small("Delete", ButtonVariant::GhostFaint)
         .on_press(|s: &mut App| s.confirm_delete = true)
         .build(k);
-    let tabs = SegmentedControl::new(&["Run", "Files", "Settings"], Some(s.tab as usize))
-        .width(None)
-        .on_pick(|s: &mut App, i, _: &mut Tx| {
-            s.tab = [Tab::Run, Tab::Files, Tab::Schedule][i];
-        })
-        .build(k);
+    let tabs = SegmentedControl::new(
+        &["Run", "Files", "Apps", "Settings"],
+        Some(match s.tab {
+            Tab::Run => 0,
+            Tab::Files => 1,
+            Tab::Apps => 2,
+            Tab::Schedule => 3,
+        }),
+    )
+    .width(None)
+    .on_pick(|s: &mut App, i, _: &mut Tx| {
+        s.tab = [Tab::Run, Tab::Files, Tab::Apps, Tab::Schedule][i];
+    })
+    .build(k);
     let mut screen = col()
         .w_full()
         .h_full()
@@ -1560,6 +1579,7 @@ fn bot_screen(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
         Tab::Run => screen.child(run_tab(s, k, slug, bot)),
         Tab::Files => screen.child(files_tab(s, k)),
         Tab::Schedule => screen.child(schedule_tab(s, k, slug, bot)),
+        Tab::Apps => screen.child(apps_tab(s, k)),
     }
 }
 
@@ -1841,6 +1861,53 @@ fn files_tab(s: &App, k: &Kit) -> El {
         None => {}
     }
     scroller(body)
+}
+
+fn apps_tab(s: &App, k: &Kit) -> El {
+    let mut list = col().w_full().gap(10.0);
+    if s.apps.is_empty() {
+        list = list.child(muted(
+            k,
+            "No apps yet. The bot publishes pages and apps with `dumbot publish`.",
+        ));
+    }
+    for (i, app) in s.apps.iter().enumerate() {
+        let path = format!("artifacts/{}", app.path);
+        let title = if app.title.is_empty() {
+            path.clone()
+        } else {
+            app.title.clone()
+        };
+        let mut info = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(title).font(k.ty.ui_medium).color(k.c.text_base).wrap());
+        if !app.title.is_empty() {
+            info = info.child(text(path).font(k.ty.small).color(k.c.text_faint).wrap());
+        }
+        let url = app.url.clone();
+        list = list.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(12.0)
+                .items_center()
+                .radius(10.0)
+                .fill(k.c.layer_01)
+                .child(info)
+                .child(
+                    small("Open", ButtonVariant::Outline)
+                        .on_press_tx(move |_: &mut App, tx| {
+                            let _ = tx.open_url(&url);
+                        })
+                        .build(k),
+                )
+                .key(format!("app/{i}")),
+        );
+    }
+    scroller(col().w_full().padding(12.0).gap(10.0).child(list))
 }
 
 fn schedule_tab(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {

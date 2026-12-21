@@ -148,7 +148,7 @@ prefer HTML. Then get its link and give that to the user:
 The link carries a key that opens that folder and everything in it, and nothing else; a file
 path gives a link to that file, opening its folder. Links stay valid, so you can update the
 files in place and the same link shows the new version. What you publish is listed, with its
-title and link, under "Published" in your Files in the dumBot app; take down something that's
+title and link, in the bot's Apps tab in the dumBot app; take down something that's
 no longer useful with `dumbot publish {slug} <path> --remove`. Keep one folder per thing you
 publish, and don't put anything there the user shouldn't see.
 
