@@ -100,11 +100,29 @@ fn collect(root: &Path, at: &Path, out: &mut Vec<(String, String)>, total: &mut 
     }
 }
 
+/// Empties `dir` without removing it: bots' containers bind-mount the config folder, and
+/// replacing the folder itself leaves their mounts pointing at a deleted directory.
+fn empty_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)?;
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Stores an app's context on the server, replacing the last one.
 pub fn save(ctx: &HostContext) -> Result<()> {
     let cfg = config_dir();
-    let _ = std::fs::remove_dir_all(&cfg);
-    std::fs::create_dir_all(&cfg)?;
+    empty_dir(&cfg)?;
     for (rel, body) in &ctx.config {
         let p = cfg.join(rel);
         // Only paths inside the folder.
@@ -120,4 +138,38 @@ pub fn save(ctx: &HostContext) -> Result<()> {
     let mut kept = ctx.clone();
     kept.config.clear();
     crate::remote::write_private(&dir().join("context.json"), &serde_json::to_vec(&kept)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_keeps_the_config_folder_mounted() {
+        let _data_dir = store::DATA_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("dumbot-context-{}", std::process::id()));
+        // SAFETY: only points the data folder at a temporary one for this test.
+        unsafe {
+            std::env::set_var("DUMBOT_DATA_DIR", &tmp);
+        }
+        let cfg = config_dir();
+        std::fs::create_dir_all(cfg.join("old")).unwrap();
+        std::fs::write(cfg.join("old/file"), "old").unwrap();
+        #[cfg(unix)]
+        let before = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&cfg).unwrap().ino()
+        };
+        save(&HostContext::default()).unwrap();
+        assert!(cfg.is_dir());
+        assert!(!cfg.join("old").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(before, std::fs::metadata(&cfg).unwrap().ino());
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
