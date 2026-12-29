@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::api::{self, Request};
 use crate::remote::{self, Clients, Identity};
 use crate::transport::Sock;
+use crate::users::{self, Actor, Users};
 use crate::{bots, container, schedule};
 
 const SCAN: Duration = Duration::from_secs(5);
@@ -23,7 +24,9 @@ const PAUSE_AFTER: Duration = Duration::from_secs(60);
 
 pub const USAGE: &str = "\
   dumbot server [--listen ADDR]  run bots on this machine for apps elsewhere (default 0.0.0.0:7457)
-  dumbot server approve <code>   pair the app showing <code>
+  dumbot server approve <code> [user]
+                                 pair the app showing <code>, as root or the given user
+                                 (created if it doesn't exist yet)
   dumbot server clients          list paired apps and pending requests
   dumbot server revoke <fp>      unpair an app (by fingerprint prefix)
   dumbot server url [URL]        show or set the address in bots' artifact links,
@@ -42,17 +45,26 @@ pub fn cli(args: &[String]) -> Result<()> {
         Some("approve") => {
             let code = args
                 .get(1)
-                .ok_or_else(|| anyhow!("usage: dumbot server approve <code>"))?;
+                .ok_or_else(|| anyhow!("usage: dumbot server approve <code> [user]"))?;
+            let mut users = Users::load();
+            let user = match args.get(2) {
+                Some(name) => match users.find(name) {
+                    Some(u) => u.clone(),
+                    None => users.add(name)?,
+                },
+                None => users.get(users::ROOT).cloned().unwrap(),
+            };
             let id = Identity::load("server")?;
-            let p = Clients::approve(code, &id.fingerprint())?;
+            let p = Clients::approve(code, &id.fingerprint(), &user.id)?;
             println!(
-                "Paired with {} ({}…). It can manage this server's bots now.",
+                "Paired with {} ({}…). It can use this server's bots as {} now.",
                 if p.name.is_empty() {
                     "the app"
                 } else {
                     &p.name
                 },
-                &p.fingerprint[..16]
+                &p.fingerprint[..16],
+                user.name
             );
             Ok(())
         }
@@ -61,7 +73,12 @@ pub fn cli(args: &[String]) -> Result<()> {
             let id = Identity::load("server")?;
             println!("This server's fingerprint: {}", id.fingerprint());
             for p in &c.approved {
-                println!("paired   {}  {}", &p.fingerprint[..16], p.name);
+                println!(
+                    "paired   {}  {}  (user {})",
+                    &p.fingerprint[..16],
+                    p.name,
+                    p.user_id()
+                );
             }
             for p in &c.pending {
                 println!("pending  {}  {}", &p.fingerprint[..16], p.name);
@@ -183,16 +200,22 @@ fn connection(tcp: TcpStream, cfg: Arc<rustls::ServerConfig>) -> Result<()> {
         .map(|c| remote::fingerprint(c))
         .ok_or_else(|| anyhow!("no client certificate"))?;
     let req: Value = remote::read_request(&mut BufReader::new(&mut tls))?;
-    if !Clients::load().is_approved(&fp) {
+    // The app must be approved and belong to a user that still exists.
+    let actor = Clients::load().approved_by(&fp).and_then(|c| {
+        let users = Users::load();
+        users.get(c.user_id()).map(Actor::of)
+    });
+    let Some(actor) = actor else {
         if req["op"] == "hello" {
             Clients::request(&fp, req["name"].as_str().unwrap_or_default())?;
             eprintln!(
-                "{peer}: an app asks to pair; run `dumbot server approve <code>` with the code it shows"
+                "{peer}: an app asks to pair; approve it from the root user's app (Users) or \
+                 run `dumbot server approve <code>` with the code it shows"
             );
         }
         remote::write_line(&mut tls, &json!({ "unpaired": true }))?;
         return finish(&mut tls);
-    }
+    };
     let res = serde_json::from_value::<Request>(req)
         .map_err(|e| anyhow!("unknown request (is the app a different version?): {e}"));
     let out = Mutex::new(&mut tls);
@@ -215,7 +238,7 @@ fn connection(tcp: TcpStream, cfg: Arc<rustls::ServerConfig>) -> Result<()> {
                 }
             }
         });
-        let res = res.and_then(|r| api::handle(r, &step));
+        let res = res.and_then(|r| api::handle(r, &actor, &step));
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         res
     });
@@ -555,7 +578,8 @@ pub fn install(args: &[String]) -> Result<()> {
         "dumBot server is running on {listen} and starts at boot.\n\
          Fingerprint: {}\n\
          In the app, choose Server… and connect to this machine; then run\n\
-         `dumbot server approve <code>` here with the code it shows.",
+         `dumbot server approve <code>` here with the code it shows (later apps the root\n\
+         user can approve under Users in the app).",
         id.fingerprint()
     );
     if container::command_output("sh", &["-c", "command -v ufw"]).is_some() {

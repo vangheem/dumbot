@@ -5,9 +5,10 @@
 //! 1. The app connects. The server doesn't know its certificate, so it records it as pending
 //!    and answers `unpaired`.
 //! 2. The app shows a code made from both certificates' fingerprints (as each side saw them)
-//!    and asks the user to run `dumbot server approve <code>` on the server.
+//!    and asks the user to approve it: on the server with `dumbot server approve <code>`, or
+//!    as root under Users in the app.
 //! 3. The server makes the same code for each pending certificate; the one that matches is
-//!    approved. Someone in the middle would have swapped a certificate on one side, so the
+//!    approved and bound to a user. Someone in the middle would have swapped a certificate on one side, so the
 //!    codes wouldn't match.
 //! 4. From then on the app only talks to that server certificate, and the server only to
 //!    approved ones. All traffic is TLS.
@@ -202,6 +203,18 @@ pub struct Paired {
     pub fingerprint: String,
     pub name: String,
     pub since: i64,
+    /// The user the app acts as. Unset on apps paired before there were users: they are root's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+impl Paired {
+    pub fn user_id(&self) -> &str {
+        match self.user.as_deref() {
+            Some(u) if !u.is_empty() => u,
+            _ => crate::users::ROOT,
+        }
+    }
 }
 
 /// What the server knows about apps: the approved ones, and those waiting for approval.
@@ -236,6 +249,11 @@ impl Clients {
         self.approved.iter().any(|c| c.fingerprint == fp)
     }
 
+    /// The approved app with this fingerprint, if any.
+    pub fn approved_by(&self, fp: &str) -> Option<&Paired> {
+        self.approved.iter().find(|c| c.fingerprint == fp)
+    }
+
     /// Records an unknown app's request to pair.
     pub fn request(fp: &str, name: &str) -> Result<()> {
         let mut c = Clients::load();
@@ -246,14 +264,15 @@ impl Clients {
             fingerprint: fp.into(),
             name: name.chars().take(80).collect(),
             since: now,
+            user: None,
         });
         let extra = c.pending.len().saturating_sub(MAX_PENDING);
         c.pending.drain(..extra);
         c.save()
     }
 
-    /// Approves the pending app whose code is `code`.
-    pub fn approve(code: &str, server_fp: &str) -> Result<Paired> {
+    /// Approves the pending app whose code is `code`, acting as `user`.
+    pub fn approve(code: &str, server_fp: &str, user: &str) -> Result<Paired> {
         let want = code.trim().to_uppercase().replace(' ', "");
         let mut c = Clients::load();
         let i = c
@@ -268,10 +287,25 @@ impl Clients {
             })?;
         let mut p = c.pending.remove(i);
         p.since = chrono::Utc::now().timestamp();
+        p.user = Some(user.into());
         c.approved.retain(|a| a.fingerprint != p.fingerprint);
         c.approved.push(p.clone());
         c.save()?;
         Ok(p)
+    }
+
+    /// Unpairs the app with exactly this fingerprint.
+    pub fn revoke(&mut self, fp: &str) -> bool {
+        let before = self.approved.len();
+        self.approved.retain(|a| a.fingerprint != fp);
+        self.approved.len() != before
+    }
+
+    /// Unpairs every app belonging to `user`.
+    pub fn revoke_user(&mut self, user: &str) -> bool {
+        let before = self.approved.len();
+        self.approved.retain(|a| a.user_id() != user);
+        self.approved.len() != before
     }
 }
 

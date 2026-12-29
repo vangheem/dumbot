@@ -507,6 +507,7 @@ mod tests {
                     slug: "alpha".into(),
                     change: crate::api::Change::Peers(["beta".into()].into()),
                 },
+                &crate::users::Actor::root(),
                 &|_| {},
             )
             .unwrap();

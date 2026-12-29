@@ -191,15 +191,28 @@ fn connect(args: &[String]) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
     let backend = crate::api::Backend::Remote(server.clone());
-    backend
-        .call::<()>(crate::api::Request::SyncContext {
-            context: crate::context::gather(),
-        })
-        .context("send your opencode config to the server")?;
+    let status = backend
+        .call::<crate::api::Status>(crate::api::Request::Status)
+        .context("check the pairing on the server")?;
+    let root = status.me.as_ref().is_none_or(|m| m.root);
+    if root {
+        backend
+            .call::<()>(crate::api::Request::SyncContext {
+                context: crate::context::gather(),
+            })
+            .context("send your opencode config to the server")?;
+    }
     let mut st = store::Store::load();
     st.remote = Some(server);
     st.save()?;
-    println!("Connected to {addr}. The app manages the bots there now.");
+    match &status.me {
+        Some(m) if !root => println!(
+            "Connected to {addr} as {}. The app manages the bots there now; your opencode \
+             config isn't sent (bots use the root user's).",
+            m.name
+        ),
+        _ => println!("Connected to {addr}. The app manages the bots now."),
+    }
     let local = bots::list();
     if !local.is_empty() {
         println!(

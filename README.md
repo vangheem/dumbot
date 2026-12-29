@@ -103,6 +103,13 @@ from source into `~/.local/bin`.
   stay each bot's own.
 - A default model (bottom of the sidebar) and a model per bot. Changing either also switches
   the bot's latest run, so a run that's working or that you message next uses it.
+- **Users and shared bots** (on a server): bots belong to the user who created them, and a
+  bot's owner (or root) can share it with other users from **••• › Sharing…**. Shared users
+  can use the bot — read and edit its files, start runs, change its schedule and settings —
+  but only the owner or root can share or delete it. Root, the server's owner, sees every
+  bot, adds and removes users, approves new apps, and is the only one who changes global
+  settings and variables (Instructions, global environment variables, global MCP servers, the
+  default model). Existing bots and paired apps belong to root.
 
 ## Bots on a server
 
@@ -112,7 +119,8 @@ schedule while your computer is off or the app is closed, with a browser of its 
 ```sh
 # On the server (Linux with systemd, or macOS), with Docker:
 dumbot install-server          # runs `dumbot server` now and at boot (port 7457)
-dumbot server approve <code>   # pairs an app (the app shows the code)
+dumbot server approve <code> [user]
+                               # pairs an app (the app shows the code), as root or `user`
 dumbot server clients          # paired apps; `dumbot server revoke <fingerprint>` unpairs
 dumbot server tunnel <host>    # reach it from anywhere through Cloudflare (below)
 ```
@@ -120,16 +128,26 @@ dumbot server tunnel <host>    # reach it from anywhere through Cloudflare (belo
 In the app, **Server…** (bottom of the sidebar) connects to it (or `dumbot connect <host>`).
 
 - **Pairing**: each machine has its own key and self-signed certificate. The first time an app
-  connects, the server doesn't know it; the app shows a code made from both keys, which you
-  approve on the server with `dumbot server approve <code>`. From then on all traffic is TLS
-  between those two keys only: the app pins the server's, the server only answers approved
-  apps. Someone in the middle would change a key, so the codes wouldn't match.
+  connects, the server doesn't know it; the app shows a code made from both keys. Approve it
+  as the root user from **Users** in the app (first pairing: `dumbot server approve <code>` on
+  the server, or `dumbot server approve <code> <user>` for another user). From then on all
+  traffic is TLS between those two keys only: the app pins the server's, the server only
+  answers approved apps. Someone in the middle would change a key, so the codes wouldn't
+  match.
+- **Users**: each paired app belongs to a user. Root (`dumbot server approve <code>`) owns the
+  server: it can see and use every bot, manages users and paired apps under **Users** in the
+  sidebar, and controls global settings and variables. Other users see the bots they own and
+  the ones shared with them; they can share their own bots with others (`••• › Sharing…`).
+  Bots on the server share its browser, and every bot gets the root user's opencode setup
+  (models, agents, skills, MCP servers, logins, GitHub CLI token, git identity, time zone),
+  which the root's app sends when it connects and every 10 minutes. Removing a user moves their
+  bots to root and unpairs their apps.
 - **Moving bots**: once paired, the app offers to move this computer's bots there (their
   folders, schedules, settings and own variables; not their run history).
-- **Your setup**: bots on a server use your computer's opencode config (models, agents,
+- **Your setup**: bots on a server use the root user's opencode config (models, agents,
   skills, MCP servers), logins, opencode version, GitHub CLI token, git identity and time
-  zone, which the app sends when it connects and every 10 minutes. The server keeps the latest
-  (owner-only) for runs while the app is closed.
+  zone, which the root's app sends when it connects and every 10 minutes. The server keeps
+  the latest (owner-only) for runs while the app is closed.
 - **It all comes back after a reboot**: the server and tunnel are services (systemd with
   lingering, or launchd), the server browser restarts with Docker, and pairings, bots and
   logins are files on the server.
@@ -167,8 +185,8 @@ server it paired with, so a wrong address can't stand in for it.
 ### On your phone
 
 The iOS and Android apps manage the bots on a dumBot server (there are no bots on the phone).
-Connect with the server's address and approve the code with `dumbot server approve <code>`,
-as for the desktop app. From the phone you can see each bot's status, read its files and
+Connect with the server's address and approve the code from the root user's app (**Users**) or
+with `dumbot server approve <code>`, as for the desktop app. From the phone you can see each bot's status, read its files and
 runs, message a run, answer its permission requests, stop or start runs, remove wake-ups, and
 create or delete bots. Bots use the opencode setup the desktop app last sent the server.
 

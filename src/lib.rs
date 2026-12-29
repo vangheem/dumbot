@@ -27,4 +27,5 @@ pub mod services;
 pub mod store;
 pub mod transport;
 pub mod update;
+pub mod users;
 pub mod view;

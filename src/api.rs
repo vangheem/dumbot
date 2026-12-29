@@ -19,6 +19,7 @@ use crate::opencode::{Client, Snapshot};
 use crate::remote::{Reply, Resend, Server};
 use crate::schedule::{self, Item, Schedule};
 use crate::store::{self, ModelRef, Store};
+use crate::users::{self, Actor, BotAccess, User, Users};
 use crate::{container, env, mcp};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +118,23 @@ pub enum Request {
     },
     /// A short-lived token to open the server browser's viewer.
     BrowserViewToken,
+    /// Adds a user (root only).
+    AddUser {
+        name: String,
+    },
+    /// Removes a user: their bots go to root, their apps are unpaired (root only).
+    RemoveUser {
+        id: String,
+    },
+    /// Approves a waiting app for a user, creating the user if `user` names no one (root only).
+    ApproveClient {
+        code: String,
+        user: String,
+    },
+    /// Unpairs an app (root only).
+    RevokeClient {
+        fingerprint: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +150,8 @@ pub enum Change {
     RemoveWakeup(Item),
     Sandbox(Sandbox),
     Peers(BTreeSet<String>),
+    /// The users the bot is shared with, beyond its owner (owner or root).
+    SharedWith(BTreeSet<String>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +199,21 @@ pub struct Status {
     /// The time zone of that clock, when the host reports a name.
     #[serde(default)]
     pub time_zone: Option<String>,
+    /// Who this app acts as. Absent from servers before users existed: root.
+    #[serde(default)]
+    pub me: Option<User>,
+    /// The server's users (for sharing a bot).
+    #[serde(default)]
+    pub users: Vec<User>,
+    /// Apps asking to pair (root only).
+    #[serde(default)]
+    pub pending: Vec<crate::remote::Paired>,
+    /// Paired apps (root only).
+    #[serde(default)]
+    pub clients: Vec<crate::remote::Paired>,
+    /// Who owns each bot shown and who it's shared with.
+    #[serde(default)]
+    pub access: BTreeMap<String, BotAccess>,
 }
 
 impl Status {
@@ -211,7 +246,7 @@ impl Backend {
     /// `step` hears progress (starting a run).
     pub fn call_with<T: DeserializeOwned>(&self, req: Request, step: Step) -> Result<T> {
         let v = match self {
-            Backend::Local => handle(req, step)?,
+            Backend::Local => handle(req, &Actor::root(), step)?,
             Backend::Remote(server) => {
                 // Starting a run may build the image first, which takes minutes. Requests
                 // that only read are sent again when a try is lost to a restarting server
@@ -395,60 +430,181 @@ pub fn record_usage(
 
 // ---- the work -----------------------------------------------------------------------------
 
-pub fn handle(req: Request, step: Step) -> Result<Value> {
+pub fn handle(req: Request, actor: &Actor, step: Step) -> Result<Value> {
     let ok = |v: Value| Ok(v);
+    let access = users::Access::load();
+    let allow = |slug: &str| -> Result<()> {
+        if access.can_use(actor, slug) {
+            Ok(())
+        } else {
+            Err(anyhow!("no bot {slug:?}"))
+        }
+    };
+    let manage = |slug: &str| -> Result<()> {
+        if access.can_manage(actor, slug) {
+            Ok(())
+        } else {
+            Err(anyhow!("only the bot's owner can do that"))
+        }
+    };
+    let root = || -> Result<()> {
+        if actor.root {
+            Ok(())
+        } else {
+            Err(anyhow!("only the root user can do that"))
+        }
+    };
     match req {
         Request::Hello { .. } => ok(json!({ "version": env!("CARGO_PKG_VERSION") })),
         Request::Status => {
-            let states = container::states().unwrap_or_default();
-            let active = active(&states);
+            let states_all = container::states().unwrap_or_default();
             let mut bots = bots::list();
+            bots.retain(|slug, _| access.can_use(actor, slug));
+            let states: HashMap<String, String> = states_all
+                .into_iter()
+                .filter(|(slug, _)| bots.contains_key(slug))
+                .collect();
+            let active = active(&states);
             record_usage(&mut bots, &states, &active);
+            let starting = starting()
+                .into_iter()
+                .filter(|(slug, _)| bots.contains_key(slug))
+                .collect();
+            let shown_access = bots
+                .keys()
+                .map(|slug| (slug.clone(), access.of(slug)))
+                .collect();
+            let all = Users::load();
+            let me = all.get(&actor.id).cloned().or_else(|| {
+                actor.root.then(|| User {
+                    id: users::ROOT.into(),
+                    name: users::ROOT.into(),
+                    root: true,
+                    created: 0,
+                })
+            });
+            let (clients, pending) = if actor.root {
+                let c = crate::remote::Clients::load();
+                (c.approved, c.pending)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             to(Status {
                 bots,
                 states,
                 active,
-                starting: starting(),
+                starting,
                 default_model: Store::load().model,
                 browser: (crate::context::current().is_some() && crate::browser::supported())
                     .then(crate::browser::info),
                 utc_offset: Some(schedule::local_offset()),
                 time_zone: container::time_zone(),
+                me,
+                users: all.users,
+                pending,
+                clients,
+                access: shown_access,
             })
         }
-        Request::Files { slug } => to(bots::files(&slug)),
-        Request::Apps { slug } => to(crate::artifacts::apps(&slug)),
-        Request::ReadFile { slug, path } => to(bots::read_file(&slug, &path)?),
+        Request::Files { slug } => {
+            allow(&slug)?;
+            to(bots::files(&slug))
+        }
+        Request::Apps { slug } => {
+            allow(&slug)?;
+            to(crate::artifacts::apps(&slug))
+        }
+        Request::ReadFile { slug, path } => {
+            allow(&slug)?;
+            to(bots::read_file(&slug, &path)?)
+        }
         Request::SaveFile {
             slug,
             path,
             content,
-        } => to(bots::save_file(&slug, &path, &content)?),
-        Request::Create { name, purpose } => to(bots::create(&name, &purpose)?),
-        Request::Delete { slug } => to(bots::delete(&slug)?),
+        } => {
+            allow(&slug)?;
+            to(bots::save_file(&slug, &path, &content)?)
+        }
+        Request::Create { name, purpose } => {
+            let slug = bots::create(&name, &purpose)?;
+            let mut ac = users::Access::load();
+            ac.set_owner(&slug, &actor.id);
+            ac.save()?;
+            to(slug)
+        }
+        Request::Delete { slug } => {
+            manage(&slug)?;
+            bots::delete(&slug)?;
+            let mut ac = users::Access::load();
+            ac.remove(&slug);
+            ac.save()?;
+            ok(Value::Null)
+        }
         Request::UpdateBot { slug, change } => {
+            match &change {
+                Change::SharedWith(list) => {
+                    manage(&slug)?;
+                    let all = Users::load();
+                    for id in list {
+                        if all.get(id).is_none() {
+                            return Err(anyhow!("no user {id:?}"));
+                        }
+                    }
+                }
+                Change::Sandbox(_) => root()?,
+                Change::Peers(peers) => {
+                    allow(&slug)?;
+                    for peer in peers {
+                        allow(peer)?;
+                    }
+                }
+                Change::Name(_)
+                | Change::Model(_)
+                | Change::Schedule { .. }
+                | Change::RemoveWakeup(_) => allow(&slug)?,
+            }
             if let Change::Name(n) = &change
                 && n.trim().is_empty()
             {
                 return Err(anyhow!("give the bot a name"));
             }
-            to(bots::update(&slug, |b| match change {
-                Change::Name(n) => b.name = n.trim().into(),
-                Change::Model(m) => b.model = m,
-                Change::Schedule {
-                    schedule,
-                    note,
-                    now,
-                } => schedule::apply(b, schedule, note, now),
-                Change::RemoveWakeup(item) => schedule::remove(b, item),
-                Change::Sandbox(s) => b.sandbox = s,
-                Change::Peers(peers) => b.peers = peers,
-            })?)
+            match change {
+                Change::SharedWith(list) => {
+                    let mut ac = users::Access::load();
+                    ac.set_shared(&slug, list);
+                    ac.save()?;
+                    to(bots::load(&slug)?)
+                }
+                other => to(bots::update(&slug, |b| match other {
+                    Change::Name(n) => b.name = n.trim().into(),
+                    Change::Model(m) => b.model = m,
+                    Change::Schedule {
+                        schedule,
+                        note,
+                        now,
+                    } => schedule::apply(b, schedule, note, now),
+                    Change::RemoveWakeup(item) => schedule::remove(b, item),
+                    Change::Sandbox(s) => b.sandbox = s,
+                    Change::Peers(peers) => b.peers = peers,
+                    Change::SharedWith(_) => {}
+                })?),
+            }
         }
-        Request::Instructions => to(store::instructions()),
-        Request::SaveInstructions { text } => to(store::save_instructions(&text)?),
+        Request::Instructions => {
+            root()?;
+            to(store::instructions())
+        }
+        Request::SaveInstructions { text } => {
+            root()?;
+            to(store::save_instructions(&text)?)
+        }
         Request::Env => {
             let mut e = env::load();
+            if !actor.root {
+                e.global.clear();
+                e.bots.retain(|slug, _| access.can_use(actor, slug));
+            }
             for v in e
                 .global
                 .values_mut()
@@ -459,6 +615,10 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
             to(e)
         }
         Request::SetEnv { bot, name, value } => {
+            match &bot {
+                None => root()?,
+                Some(slug) => allow(slug)?,
+            }
             if !env::valid_name(&name) {
                 return Err(anyhow!(
                     "names use letters, digits and underscores, and don't start with a digit"
@@ -479,17 +639,32 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
                 }
             }
             e.save()?;
-            handle(Request::Env, step)
+            handle(Request::Env, actor, step)
         }
-        Request::BotMcp => to(mcp::load()),
-        Request::InstalledMcp { slug } => to(mcp::installed(&slug)),
+        Request::BotMcp => {
+            let mut m = mcp::load();
+            if !actor.root {
+                m.global.clear();
+                m.bots.retain(|slug, _| access.can_use(actor, slug));
+            }
+            to(m)
+        }
+        Request::InstalledMcp { slug } => {
+            allow(&slug)?;
+            to(mcp::installed(&slug))
+        }
         Request::SaveBotMcp { bot, servers } => {
+            match &bot {
+                None => root()?,
+                Some(slug) => allow(slug)?,
+            }
             let mut m = mcp::load();
             m.set(bot.as_deref(), servers);
             m.save()?;
             to(m)
         }
         Request::SetDefaultModel { model } => {
+            root()?;
             let mut s = Store::load();
             s.model = model;
             to(s.save()?)
@@ -499,8 +674,12 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
             reason,
             notes,
             message,
-        } => to(start_run(&slug, &reason, &notes, message.as_deref(), step)?),
+        } => {
+            allow(&slug)?;
+            to(start_run(&slug, &reason, &notes, message.as_deref(), step)?)
+        }
         Request::Snapshot { slug, session } => {
+            allow(&slug)?;
             let snap: Result<Snapshot> = bot_client(&slug).and_then(|c| c.snapshot(&session));
             to(snap.or_else(|e| {
                 // A run from before bots ran in containers, whose bot has one now.
@@ -514,6 +693,7 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
             session,
             action,
         } => {
+            allow(&slug)?;
             let c = bot_client(&slug)?;
             match action {
                 SessionAction::Prompt { text } => c.prompt(&session, &text)?,
@@ -529,7 +709,10 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
         }
         Request::Models => {
             let states = container::states().unwrap_or_default();
-            for (slug, _) in states.iter().filter(|(_, st)| *st == "running") {
+            for (slug, _) in states
+                .iter()
+                .filter(|(slug, st)| *st == "running" && access.can_use(actor, slug))
+            {
                 if let Ok(list) = container::client(slug).and_then(|c| c.models()) {
                     return to(list);
                 }
@@ -538,12 +721,18 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
                 .context("no bot container is running yet")?
                 .models()?)
         }
-        Request::Doctor => to(container::doctor(&bots::list())),
+        Request::Doctor => {
+            let mut bots = bots::list();
+            bots.retain(|slug, _| access.can_use(actor, slug));
+            to(container::doctor(&bots))
+        }
         Request::SyncContext { context } => {
+            root()?;
             crate::context::save(&context)?;
             ok(Value::Null)
         }
         Request::Upload { slug, files } => {
+            allow(&slug)?;
             let d = bots::dir(&slug);
             if !d.join("bot.json").exists() {
                 return Err(anyhow!("no bot {slug:?}"));
@@ -574,9 +763,50 @@ pub fn handle(req: Request, step: Step) -> Result<Value> {
                 e.bots.insert(slug.clone(), vars);
                 e.save()?;
             }
+            let mut ac = users::Access::load();
+            ac.set_owner(&slug, &actor.id);
+            ac.save()?;
             ok(Value::Null)
         }
         Request::BrowserViewToken => to(crate::view::mint_token()?),
+        Request::AddUser { name } => {
+            root()?;
+            let mut users = Users::load();
+            to(users.add(&name)?)
+        }
+        Request::RemoveUser { id } => {
+            root()?;
+            let mut users = Users::load();
+            users.remove(&id)?;
+            let mut ac = users::Access::load();
+            ac.reassign(&id, users::ROOT);
+            ac.save()?;
+            let mut c = crate::remote::Clients::load();
+            if c.revoke_user(&id) {
+                c.save()?;
+            }
+            ok(Value::Null)
+        }
+        Request::ApproveClient { code, user } => {
+            root()?;
+            let mut users = Users::load();
+            let id = match users.find(&user) {
+                Some(u) => u.id.clone(),
+                None => users.add(&user)?.id,
+            };
+            let server_fp = crate::remote::Identity::load("server")?.fingerprint();
+            crate::remote::Clients::approve(&code, &server_fp, &id)?;
+            ok(Value::Null)
+        }
+        Request::RevokeClient { fingerprint } => {
+            root()?;
+            let mut c = crate::remote::Clients::load();
+            if !c.revoke(&fingerprint) {
+                return Err(anyhow!("no paired app with that fingerprint"));
+            }
+            c.save()?;
+            ok(Value::Null)
+        }
     }
 }
 
@@ -699,6 +929,202 @@ mod tests {
         assert_eq!(v["change"]["name"], "Butler");
         let back: Request = serde_json::from_value(v).unwrap();
         assert!(matches!(back, Request::UpdateBot { .. }));
+    }
+
+    fn sandbox(f: impl FnOnce()) {
+        let _g = crate::store::DATA_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "dumbot-api-{}-{}",
+            std::process::id(),
+            crate::view::random_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var("DUMBOT_DATA_DIR").ok();
+        // Set while nothing else reads it (the guard serializes these tests).
+        unsafe { std::env::set_var("DUMBOT_DATA_DIR", &dir) };
+        f();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("DUMBOT_DATA_DIR", v) },
+            None => unsafe { std::env::remove_var("DUMBOT_DATA_DIR") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn users_own_and_share_bots() {
+        sandbox(|| {
+            let root = Actor::root();
+            let mut us = Users::load();
+            let alice_user = us.add("Alice").unwrap();
+            let bob_user = us.add("Bob").unwrap();
+            assert_eq!(alice_user.id, "alice");
+            assert!(us.add("alice").is_err());
+            let alice = Actor::of(&alice_user);
+            let bob = Actor::of(&bob_user);
+            let none: Step = &|_| {};
+
+            let alpha: String = serde_json::from_value(
+                handle(
+                    Request::Create {
+                        name: "Alpha".into(),
+                        purpose: "Root's.".into(),
+                    },
+                    &root,
+                    none,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let mine: String = serde_json::from_value(
+                handle(
+                    Request::Create {
+                        name: "Alice mine".into(),
+                        purpose: "Alice's.".into(),
+                    },
+                    &alice,
+                    none,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            let status = |actor: &Actor| -> Status {
+                serde_json::from_value(handle(Request::Status, actor, none).unwrap()).unwrap()
+            };
+            let st = status(&alice);
+            assert!(st.bots.contains_key(&mine) && !st.bots.contains_key(&alpha));
+            assert_eq!(st.me.as_ref().unwrap().id, "alice");
+            assert!(st.pending.is_empty() && st.clients.is_empty());
+            assert!(
+                handle(
+                    Request::ReadFile {
+                        slug: alpha.clone(),
+                        path: "AGENTS.md".into()
+                    },
+                    &alice,
+                    none
+                )
+                .is_err()
+            );
+            assert!(handle(Request::SaveInstructions { text: "x".into() }, &alice, none).is_err());
+            assert!(
+                handle(
+                    Request::UpdateBot {
+                        slug: mine.clone(),
+                        change: Change::Sandbox(Default::default())
+                    },
+                    &alice,
+                    none
+                )
+                .is_err()
+            );
+
+            // The owner (here root) shares a bot; sharing lets it be used but not managed.
+            handle(
+                Request::UpdateBot {
+                    slug: alpha.clone(),
+                    change: Change::SharedWith([alice.id.clone()].into()),
+                },
+                &root,
+                none,
+            )
+            .unwrap();
+            assert!(status(&alice).bots.contains_key(&alpha));
+            assert!(status(&bob).bots.is_empty());
+            assert!(
+                handle(
+                    Request::ReadFile {
+                        slug: alpha.clone(),
+                        path: "AGENTS.md".into()
+                    },
+                    &alice,
+                    none
+                )
+                .is_ok()
+            );
+            assert!(
+                handle(
+                    Request::UpdateBot {
+                        slug: alpha.clone(),
+                        change: Change::SharedWith(Default::default())
+                    },
+                    &alice,
+                    none
+                )
+                .is_err()
+            );
+            assert!(
+                handle(
+                    Request::Delete {
+                        slug: alpha.clone()
+                    },
+                    &alice,
+                    none
+                )
+                .is_err()
+            );
+
+            // Removing a user moves their bots to root and stops sharing any bot with them.
+            handle(
+                Request::RemoveUser {
+                    id: alice.id.clone(),
+                },
+                &root,
+                none,
+            )
+            .unwrap();
+            assert!(status(&alice).bots.is_empty());
+            let st = status(&root);
+            assert!(st.bots.contains_key(&mine) && st.bots.contains_key(&alpha));
+            assert_eq!(st.access[&alpha].shared.len(), 0);
+            assert_eq!(st.access[&mine].owner, "root");
+        });
+    }
+
+    #[test]
+    fn approving_an_app_binds_it_to_a_user() {
+        sandbox(|| {
+            let root = Actor::root();
+            let none: Step = &|_| {};
+            handle(
+                Request::AddUser {
+                    name: "Alice".into(),
+                },
+                &root,
+                none,
+            )
+            .unwrap();
+            let sfp = crate::remote::Identity::load("server")
+                .unwrap()
+                .fingerprint();
+            crate::remote::Clients::request("aa11", "Alice's laptop").unwrap();
+            let code = crate::remote::pairing_code(&sfp, "aa11");
+            // A waiting app is visible to root in Status, with its code derivable from the
+            // pinned server key; approving it attaches it to an existing user by name.
+            let st: Status =
+                serde_json::from_value(handle(Request::Status, &root, none).unwrap()).unwrap();
+            assert_eq!(st.pending.len(), 1);
+            assert!(
+                handle(
+                    Request::ApproveClient {
+                        code,
+                        user: "alice".into()
+                    },
+                    &root,
+                    none
+                )
+                .is_ok()
+            );
+            let c = crate::remote::Clients::load();
+            let p = c.approved_by("aa11").unwrap();
+            assert_eq!(p.user_id(), "alice");
+            // An old entry with no user belongs to root.
+            let old: crate::remote::Paired =
+                serde_json::from_str(r#"{"fingerprint":"bb22","name":"old","since":1}"#).unwrap();
+            assert_eq!(old.user_id(), "root");
+        });
     }
 
     /// Against a paired server, with a data dir (`DUMBOT_DATA_DIR`) paired to it
