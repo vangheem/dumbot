@@ -81,6 +81,8 @@ struct App {
     /// Each bot's container state (`running`, `paused`, …).
     states: HashMap<String, String>,
     default_model: Option<ModelRef>,
+    /// Whether this app acts as the server's root user (the default model is root's).
+    me_root: bool,
     /// The server's models: `provider/id`, name, provider name.
     models: Vec<(String, String, String)>,
     models_loading: bool,
@@ -192,6 +194,7 @@ fn init() -> App {
         status_inflight: false,
         states: HashMap::new(),
         default_model: None,
+        me_root: true,
         models: Vec::new(),
         models_loading: false,
         next_models: 0.0,
@@ -1051,6 +1054,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                         s.browser = st.browser;
                         s.states = st.states;
                         s.default_model = st.default_model;
+                        s.me_root = st.me.as_ref().is_none_or(|m| m.root);
                         if let Some(slug) = s.selected()
                             && !s.bots.contains_key(slug)
                         {
@@ -1278,7 +1282,7 @@ fn connect_screen(s: &App, k: &Kit) -> El {
                 .fill(k.c.layer_01)
                 .child(muted(
                     k,
-                    "The server doesn't know this phone yet. To pair them, run this on the server:",
+                    "The server doesn't know this phone yet. Ask the server's owner to approve it, or run this on the server:",
                 ))
                 .child(
                     text(cmd.clone())
@@ -1398,12 +1402,14 @@ fn bots_screen(s: &App, k: &Kit) -> El {
                 .key(format!("bot/{slug}")),
         );
     }
-    list = list.child(setting_row(
-        k,
-        "Default model",
-        s.model_name(s.default_model.as_ref(), "opencode default"),
-        |s: &mut App| s.open_picker(None),
-    ));
+    if s.me_root {
+        list = list.child(setting_row(
+            k,
+            "Default model",
+            s.model_name(s.default_model.as_ref(), "opencode default"),
+            |s: &mut App| s.open_picker(None),
+        ));
+    }
     if let Some(b) = &s.browser {
         let value = match (b.handoffs.len(), &b.problem) {
             (n, _) if n > 0 => format!("{n} waiting"),

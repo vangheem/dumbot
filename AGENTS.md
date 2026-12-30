@@ -11,7 +11,8 @@ the tool bots run inside their containers. `README.md` covers what it does for u
     layout; `agent.rs` the right-hand run panel; `dialogs.rs` the modal dialogs.
     `view.rs`: the server browser's viewer in the app.
   - `api.rs`: every operation on bots as a `Request`; `handle` runs it on the machine the
-    bots live on, whether that's this computer or a server.
+    bots live on, whether that's this computer or a server, for an acting user (root,
+    owner, shared user).
   - `remote.rs` (pairing, mutual TLS by fingerprint), `transport.rs` (TCP or WebSocket),
     `server.rs` (`dumbot server`, `install-server`, the self-updater), `context.rs` (what a
     server takes from the app's computer: opencode config, logins, gh token, git identity).
@@ -19,6 +20,7 @@ the tool bots run inside their containers. `README.md` covers what it does for u
     It sets the container's environment, including `PATH`, which replaces the image's.
   - `bots.rs` (bots on disk), `schedule.rs` (wake-ups), `env.rs` (bots' env vars and
     `dumbot shell`), `mcp.rs`, `messages.rs` (bots messaging each other, `dumbot tell`),
+    `users.rs` (server users, root, bot ownership and sharing),
     `browser.rs` (the server's Chrome), `opencode.rs`,
     `store.rs`, `update.rs` (release checks and self-install), `appbundle.rs` (macOS).
   - `cli.rs`: `dumbot <command>`; its `USAGE` is `dumbot help`.

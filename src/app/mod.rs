@@ -20,7 +20,7 @@ use crate::bots::{self, Bot, Run};
 use crate::opencode::{Entry, Snapshot};
 use crate::remote::{self, Server};
 use crate::store::{ModelRef, Store};
-use crate::{appbundle, artifacts, container, env, mcp, opencode, schedule, update};
+use crate::{appbundle, artifacts, container, env, mcp, opencode, schedule, update, users};
 
 mod agent;
 mod dialogs;
@@ -115,6 +115,21 @@ struct ConnectEdit {
     error: Option<String>,
 }
 
+/// The Users dialog (root only): users, paired apps, and apps waiting to pair.
+struct UsersEdit {
+    name: TextEdit,
+    /// The user to approve each waiting app for, by fingerprint (a new or existing user).
+    approve: BTreeMap<String, TextEdit>,
+    error: Option<String>,
+}
+
+/// Sharing a bot with other users.
+#[derive(Clone)]
+struct SharingEdit {
+    slug: String,
+    shared: BTreeSet<String>,
+}
+
 /// The MCP dialog: bot-only servers for every bot (`bot` none) or one bot, and the form to
 /// add or change one. Changes are saved as they're made.
 struct McpEdit {
@@ -194,6 +209,17 @@ struct App {
     connect: Option<ConnectEdit>,
     next_pair: f64,
     next_context_push: f64,
+    /// Who this app acts as on the server (root on a server without users), the server's
+    /// users, its paired apps and apps waiting to pair, and who owns each bot shown.
+    me: Option<users::User>,
+    status_seen: bool,
+    users: Vec<users::User>,
+    waiting: Vec<remote::Paired>,
+    clients: Vec<remote::Paired>,
+    access: BTreeMap<String, users::BotAccess>,
+    seen_waiting: HashSet<String>,
+    users_edit: Option<UsersEdit>,
+    sharing_edit: Option<SharingEdit>,
     mcp_edit: Option<McpEdit>,
     /// The server browser (connected to a server), and the handoffs already announced.
     server_browser: Option<crate::browser::Info>,
@@ -288,6 +314,15 @@ fn init() -> App {
         connect: None,
         next_pair: 0.0,
         next_context_push: 0.0,
+        me: None,
+        status_seen: false,
+        users: Vec::new(),
+        waiting: Vec::new(),
+        clients: Vec::new(),
+        access: BTreeMap::new(),
+        seen_waiting: HashSet::new(),
+        users_edit: None,
+        sharing_edit: None,
         mcp_edit: None,
         server_browser: None,
         seen_handoffs: HashSet::new(),
@@ -406,6 +441,41 @@ impl App {
     /// Whether a bot's run is being started, here or by the server.
     fn is_starting(&self, slug: &str) -> bool {
         self.starting.contains(slug) || self.server_starting.contains_key(slug)
+    }
+
+    /// Whether this app acts as the root user (a server from before users existed: yes).
+    fn is_root(&self) -> bool {
+        self.me.as_ref().is_none_or(|m| m.root)
+    }
+
+    fn me_id(&self) -> &str {
+        self.me.as_ref().map_or(users::ROOT, |m| m.id.as_str())
+    }
+
+    fn user_name(&self, id: &str) -> String {
+        self.users
+            .iter()
+            .find(|u| u.id == id)
+            .map_or_else(|| id.to_string(), |u| u.name.clone())
+    }
+
+    /// Whether this app can change who a bot is shared with, or delete it: its owner or root.
+    fn can_manage(&self, slug: &str) -> bool {
+        self.is_root()
+            || self
+                .access
+                .get(slug)
+                .is_none_or(|a| a.owner == self.me_id())
+    }
+
+    /// The pairing code for a waiting app, from the pinned server key and the app's key.
+    fn waiting_code(&self, fingerprint: &str) -> String {
+        match &self.backend {
+            Backend::Remote(s) => {
+                remote::pairing_code(s.fingerprint.as_deref().unwrap_or_default(), fingerprint)
+            }
+            Backend::Local => String::new(),
+        }
     }
 
     /// Changes a bot where it lives, returning it as changed.
@@ -1302,6 +1372,163 @@ impl App {
         }
     }
 
+    fn open_users(&mut self) {
+        let approve = self
+            .waiting
+            .iter()
+            .map(|p| (p.fingerprint.clone(), TextEdit::new("")))
+            .collect();
+        let mut name = TextEdit::new("");
+        name.focused = true;
+        self.users_edit = Some(UsersEdit {
+            name,
+            approve,
+            error: None,
+        });
+    }
+
+    fn add_user(&mut self) {
+        let Some(e) = &mut self.users_edit else {
+            return;
+        };
+        let name = e.name.text.trim().to_string();
+        if name.is_empty() {
+            e.error = Some("Give the user a name.".into());
+            return;
+        }
+        e.error = None;
+        let backend = self.backend.clone();
+        self.bg(
+            move || backend.call::<users::User>(Request::AddUser { name }),
+            |s, res, _| {
+                let Some(e) = &mut s.users_edit else { return };
+                match res {
+                    Ok(u) => {
+                        if !s.users.iter().any(|x| x.id == u.id) {
+                            s.users.push(u);
+                        }
+                        e.name = TextEdit::new("");
+                        e.name.focused = true;
+                        e.error = None;
+                    }
+                    Err(err) => e.error = Some(format!("{err:#}")),
+                }
+            },
+        );
+    }
+
+    fn remove_user(&mut self, id: String) {
+        let target = id.clone();
+        let backend = self.backend.clone();
+        self.bg(
+            move || backend.call::<()>(Request::RemoveUser { id }),
+            move |s, res, _| match res {
+                Ok(()) => {
+                    s.users.retain(|u| u.id != target);
+                    s.access.retain(|_, a| a.owner != target);
+                    for a in s.access.values_mut() {
+                        a.shared.remove(&target);
+                    }
+                    if let Some(e) = &mut s.users_edit {
+                        e.error = None;
+                    }
+                }
+                Err(err) => {
+                    if let Some(e) = &mut s.users_edit {
+                        e.error = Some(format!("{err:#}"));
+                    }
+                }
+            },
+        );
+    }
+
+    fn approve_client(&mut self, fingerprint: String) {
+        let Some(e) = &mut self.users_edit else {
+            return;
+        };
+        let name = e
+            .approve
+            .get(&fingerprint)
+            .map(|t| t.text.trim().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            e.error = Some("Type the user's name (a new one, or an existing user's).".into());
+            return;
+        }
+        e.error = None;
+        let code = self.waiting_code(&fingerprint);
+        let fp = fingerprint.clone();
+        let backend = self.backend.clone();
+        self.bg(
+            move || backend.call::<()>(Request::ApproveClient { code, user: name }),
+            move |s, res, _| {
+                let Some(e) = &mut s.users_edit else { return };
+                match res {
+                    Ok(()) => {
+                        s.waiting.retain(|p| p.fingerprint != fp);
+                        e.approve.remove(&fp);
+                        e.error = None;
+                        s.notify("Approved the app; it is connected now.", false);
+                    }
+                    Err(err) => e.error = Some(format!("{err:#}")),
+                }
+            },
+        );
+    }
+
+    fn revoke_client(&mut self, fingerprint: String) {
+        let backend = self.backend.clone();
+        self.bg(
+            move || backend.call::<()>(Request::RevokeClient { fingerprint }),
+            |s, res, _| {
+                if let Err(err) = res
+                    && let Some(e) = &mut s.users_edit
+                {
+                    e.error = Some(format!("{err:#}"));
+                }
+            },
+        );
+    }
+
+    fn open_sharing(&mut self) {
+        let Some(slug) = self.selected.clone() else {
+            return;
+        };
+        let shared = self
+            .access
+            .get(&slug)
+            .map(|a| a.shared.clone())
+            .unwrap_or_default();
+        self.sharing_edit = Some(SharingEdit { slug, shared });
+    }
+
+    fn toggle_shared(&mut self, id: &str) {
+        if let Some(e) = &mut self.sharing_edit
+            && !e.shared.remove(id)
+        {
+            e.shared.insert(id.into());
+        }
+    }
+
+    fn save_sharing(&mut self) {
+        let Some(e) = self.sharing_edit.clone() else {
+            return;
+        };
+        if self
+            .update_bot(&e.slug, Change::SharedWith(e.shared.clone()))
+            .is_none()
+        {
+            return;
+        }
+        let entry = self.access.entry(e.slug.clone()).or_default();
+        if entry.owner.is_empty() {
+            entry.owner = users::ROOT.into();
+        }
+        entry.shared = e.shared;
+        self.sharing_edit = None;
+        self.notify("Saved who this bot is shared with.", false);
+    }
+
     fn save_sandbox(&mut self) {
         let Some(e) = self.sandbox_edit.take() else {
             return;
@@ -1529,6 +1756,15 @@ impl App {
             Backend::Remote(_) => None,
         };
         self.backend = backend;
+        self.me = None;
+        self.status_seen = false;
+        self.users.clear();
+        self.waiting.clear();
+        self.clients.clear();
+        self.access.clear();
+        self.seen_waiting.clear();
+        self.users_edit = None;
+        self.sharing_edit = None;
         self.bots.clear();
         self.selected = None;
         self.files.clear();
@@ -1553,9 +1789,10 @@ impl App {
         self.wake();
     }
 
-    /// Sends the server what its bots take from this computer (see `context`).
+    /// Sends the server what its bots take from this computer (see `context`). Only the root
+    /// user's app does: its opencode setup is what every bot on the server uses.
     fn push_context(&mut self) {
-        if !self.backend.is_remote() {
+        if !self.backend.is_remote() || !self.status_seen || !self.is_root() {
             return;
         }
         let backend = self.backend.clone();
@@ -1684,7 +1921,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if live && s.models.is_empty() && !s.models_loading && now >= s.next_models {
         s.load_models();
     }
-    if live && s.backend.is_remote() && now >= s.next_context_push {
+    if live && s.backend.is_remote() && s.status_seen && s.is_root() && now >= s.next_context_push {
         s.next_context_push = now + CONTEXT_PUSH_SECS;
         s.push_context();
     }
@@ -1753,8 +1990,39 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                         }
                     };
                     s.server_error = None;
+                    let rule_clock = st.rule_clock();
+                    s.me = st.me;
+                    s.status_seen = true;
+                    s.users = st.users;
+                    s.access = st.access;
+                    let new_waiting: Vec<String> = st
+                        .pending
+                        .iter()
+                        .filter(|p| !s.seen_waiting.contains(&p.fingerprint))
+                        .map(|p| p.fingerprint.clone())
+                        .collect();
+                    if !new_waiting.is_empty() {
+                        s.seen_waiting.extend(new_waiting);
+                        let msg = "An app is asking to pair with this server";
+                        notify_desktop(&format!("{msg}. Approve it from Users in the app."));
+                        s.notify(
+                            format!("{msg}. Open Users in the sidebar to approve it."),
+                            false,
+                        );
+                    }
+                    s.waiting = st.pending;
                     if s.backend.is_remote() {
-                        schedule::set_rule_clock(Some(st.rule_clock()));
+                        schedule::set_rule_clock(Some(rule_clock));
+                    }
+                    s.clients = st.clients;
+                    if let Some(e) = &mut s.users_edit {
+                        for p in &s.waiting {
+                            e.approve
+                                .entry(p.fingerprint.clone())
+                                .or_insert_with(|| TextEdit::new(""));
+                        }
+                        e.approve
+                            .retain(|fp, _| s.waiting.iter().any(|p| &p.fingerprint == fp));
                     }
                     s.containers = st.states;
                     s.active = st.active;
@@ -2045,7 +2313,7 @@ fn bot_menu(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             f(s);
         })
     };
-    Menu::new("bot-menu")
+    let mut menu = Menu::new("bot-menu")
         .trigger(trigger)
         .open(s.bot_menu)
         .on_close(|s: &mut App| s.bot_menu = false)
@@ -2055,9 +2323,14 @@ fn bot_menu(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .item(item("Schedule", |s| s.tab = Tab::Schedule))
         .item(item("Environment…", |s| s.open_env(s.selected.clone())))
         .item(item("MCP…", |s| s.open_mcp(s.selected.clone())))
-        .item(item("Bot messaging…", |s| s.open_peers()))
-        .item(item("Container…", |s| s.open_sandbox()))
-        .separator()
+        .item(item("Bot messaging…", |s| s.open_peers()));
+    if s.selected.as_deref().is_some_and(|slug| s.can_manage(slug)) {
+        menu = menu.item(item("Sharing…", |s| s.open_sharing()));
+    }
+    if s.is_root() {
+        menu = menu.item(item("Container…", |s| s.open_sandbox()));
+    }
+    menu.separator()
         .item(item("Upload…", |s| s.upload_open = true))
         .build(k, layer)
 }
@@ -2215,55 +2488,73 @@ fn sidebar(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .key("update-available"),
         );
     }
-    let model = model_picker(s, k, layer, None);
-    footer = footer.child(
-        col()
-            .w_full()
-            .px(12.0)
-            .py(8.0)
-            .gap(6.0)
-            .child(
-                text("Default model")
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_muted),
-            )
-            .child(model),
-    );
-    footer = footer
-        .child(
+    if s.is_root() {
+        let model = model_picker(s, k, layer, None);
+        footer = footer.child(
+            col()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(6.0)
+                .child(
+                    text("Default model")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(model),
+        );
+        footer = footer.child(
             SidebarRow::new("Instructions")
                 .height(32.0)
                 .on_select(|s: &mut App, _| s.open_instructions())
                 .build(k)
                 .key("instructions"),
-        )
-        .child(
+        );
+        footer = footer.child(
             SidebarRow::new("Environment variables")
                 .height(32.0)
                 .on_select(|s: &mut App, _| s.open_env(None))
                 .build(k)
                 .key("environment"),
-        )
-        .child(server_browser_row(s, k))
-        .child(
+        );
+    }
+    footer = footer.child(server_browser_row(s, k));
+    if s.is_root() {
+        footer = footer.child(
             SidebarRow::new("MCP")
                 .height(32.0)
                 .on_select(|s: &mut App, _| s.open_mcp(None))
                 .build(k)
                 .key("bot-mcp"),
-        )
-        .child(
-            SidebarRow::new(match (&s.backend, &s.server_error) {
-                (Backend::Local, _) => "Bots run on this computer".to_string(),
-                (Backend::Remote(r), None) => format!("Bots run on {}", r.addr),
-                (Backend::Remote(r), Some(_)) => format!("Can't reach {}", r.addr),
-            })
-            .subtitle("Server…")
-            .height(44.0)
-            .on_select(|s: &mut App, _| s.open_connect())
-            .build(k)
-            .key("server"),
         );
+    }
+    if s.backend.is_remote() && s.is_root() {
+        let subtitle = if s.waiting.is_empty() {
+            "Users and paired apps".to_string()
+        } else {
+            format!("{} waiting to pair", s.waiting.len())
+        };
+        footer = footer.child(
+            SidebarRow::new("Users")
+                .subtitle(subtitle)
+                .height(44.0)
+                .on_select(|s: &mut App, _| s.open_users())
+                .build(k)
+                .key("users"),
+        );
+    }
+    footer = footer.child(
+        SidebarRow::new(match (&s.backend, &s.server_error) {
+            (Backend::Local, _) => "Bots run on this computer".to_string(),
+            (Backend::Remote(r), None) => format!("Bots run on {}", r.addr),
+            (Backend::Remote(r), Some(_)) => format!("Can't reach {}", r.addr),
+        })
+        .subtitle("Server…")
+        .height(44.0)
+        .on_select(|s: &mut App, _| s.open_connect())
+        .build(k)
+        .key("server"),
+    );
     sb = sb.footer(footer);
     sb.build(k)
 }
@@ -2301,9 +2592,18 @@ fn main_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         },
         |m| s.model_name(m),
     );
+    let owner = if s.backend.is_remote() {
+        let id = s
+            .access
+            .get(&slug)
+            .map_or(users::ROOT, |a| a.owner.as_str());
+        format!(" · owner: {}", s.user_name(id))
+    } else {
+        String::new()
+    };
     head = head.child(
         text(format!(
-            "{} · model: {model} · {} runs",
+            "{} · model: {model} · {} runs{owner}",
             match &s.backend {
                 Backend::Local => bots::dir(&slug).display().to_string(),
                 Backend::Remote(r) => format!("on {}", r.addr),
@@ -2445,9 +2745,14 @@ fn main_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             .child(content),
     );
     let drop_slug = slug.clone();
+    let deletable = s.can_manage(&slug);
     let delete = small("Delete bot", ButtonVariant::GhostFaint)
         .on_press(move |s: &mut App| s.confirm = Some(Confirm::Delete(slug.clone())))
         .build(k);
+    let mut actions = row().padding(12.0);
+    if deletable {
+        actions = actions.child(delete);
+    }
     col()
         .w_full()
         .h_full()
@@ -2458,7 +2763,7 @@ fn main_pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .items_start()
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
                 .child(head.grow(1.0).min_w(0.0))
-                .child(row().padding(12.0).child(delete)),
+                .child(actions),
         )
         .child(
             row()

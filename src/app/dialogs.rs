@@ -634,7 +634,7 @@ fn connect_dialog(s: &App, c: &ConnectEdit, k: &Kit, layer: &mut Vec<El>) {
                 .radius(8.0)
                 .fill(k.c.layer_01)
                 .child(
-                    text("The server doesn't know this app yet. To pair them, run this on the server:")
+                    text("The server doesn't know this app yet. Ask the server's owner to approve it, or run this on the server:")
                         .font(k.ty.ui)
                         .color(k.c.text_base)
                         .wrap(),
@@ -756,6 +756,249 @@ fn close_dialogs(s: &mut App) {
     s.connect = None;
     s.mcp_edit = None;
     s.upload_open = false;
+    s.users_edit = None;
+    s.sharing_edit = None;
+}
+
+fn users_dialog(s: &App, e: &UsersEdit, k: &Kit, layer: &mut Vec<El>) {
+    let mut body = vec![label(k, "Users")];
+    for u in &s.users {
+        let id = u.id.clone();
+        let mut line = row().w_full().gap(8.0).items_center().child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(u.name.clone())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(if u.root {
+                        format!("{} · root", u.id)
+                    } else {
+                        u.id.clone()
+                    })
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+                ),
+        );
+        if !u.root {
+            line = line.child(
+                small("Remove", ButtonVariant::GhostFaint)
+                    .on_press(move |s: &mut App| s.remove_user(id.clone()))
+                    .build(k),
+            );
+        }
+        body.push(line.key(format!("user/{}", u.id)));
+    }
+    body.push(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                TextInput::new(&e.name)
+                    .placeholder("New user's name")
+                    .width(None)
+                    .on_edit(|s: &mut App| &mut s.users_edit.as_mut().expect("dialog open").name)
+                    .on_submit(|s: &mut App, _| s.add_user())
+                    .build(k),
+            )
+            .child(
+                small("Add", ButtonVariant::Outline)
+                    .on_press(|s: &mut App| s.add_user())
+                    .build(k),
+            ),
+    );
+    if !s.waiting.is_empty() {
+        body.push(label(k, "Waiting to pair"));
+        for p in &s.waiting {
+            let fp = p.fingerprint.clone();
+            let code = s.waiting_code(&fp);
+            let mut card = col()
+                .w_full()
+                .gap(6.0)
+                .padding(10.0)
+                .radius(8.0)
+                .fill(k.c.layer_01)
+                .child(
+                    row().w_full().gap(8.0).items_center().child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(if p.name.is_empty() {
+                                    "An app".to_string()
+                                } else {
+                                    p.name.clone()
+                                })
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                            )
+                            .child(
+                                text(format!("Code: {code}"))
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_muted),
+                            ),
+                    ),
+                );
+            if let Some(t) = e.approve.get(&fp) {
+                let edit_fp = fp.clone();
+                let submit_fp = fp.clone();
+                card = card.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            TextInput::new(t)
+                                .placeholder("User's name (new, or an existing user's)")
+                                .width(None)
+                                .on_edit(move |s: &mut App| {
+                                    s.users_edit
+                                        .as_mut()
+                                        .expect("dialog open")
+                                        .approve
+                                        .get_mut(&edit_fp)
+                                        .expect("field")
+                                })
+                                .on_submit(move |s: &mut App, _| {
+                                    s.approve_client(submit_fp.clone())
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            small("Approve", ButtonVariant::Contrast)
+                                .on_press(move |s: &mut App| s.approve_client(fp.clone()))
+                                .build(k),
+                        ),
+                );
+            }
+            body.push(card.key(format!("waiting/{}", &p.fingerprint[..16])));
+        }
+    }
+    if !s.clients.is_empty() {
+        body.push(label(k, "Paired apps"));
+        for c in &s.clients {
+            let fp = c.fingerprint.clone();
+            body.push(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(if c.name.is_empty() {
+                                    c.fingerprint[..16].to_string()
+                                } else {
+                                    c.name.clone()
+                                })
+                                .font(k.ty.ui)
+                                .color(k.c.text_base),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} · {}",
+                                    s.user_name(c.user_id()),
+                                    c.fingerprint[..16].chars().take(16).collect::<String>()
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                            ),
+                    )
+                    .child(
+                        small("Unpair", ButtonVariant::GhostFaint)
+                            .on_press(move |s: &mut App| s.revoke_client(fp.clone()))
+                            .build(k),
+                    ),
+            );
+        }
+    }
+    if let Some(err) = &e.error {
+        body.push(
+            text(err.clone())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .wrap()
+                .selectable(true),
+        );
+    }
+    let done = Button::new("Done")
+        .variant(ButtonVariant::Contrast)
+        .on_press(close_dialogs)
+        .build(k);
+    modal(
+        "users",
+        "Users",
+        Some(
+            "People who use this server. Each app is paired to one user: root manages users, paired apps and the server's global settings and variables; everyone owns the bots they create, and a bot's owner (or root) can share it with another user.",
+        ),
+        body,
+        vec![done],
+        k,
+        layer,
+    );
+}
+
+fn sharing_dialog(s: &App, e: &SharingEdit, k: &Kit, layer: &mut Vec<El>) {
+    let owner = s
+        .access
+        .get(&e.slug)
+        .map(|a| a.owner.clone())
+        .filter(|o| !o.is_empty())
+        .unwrap_or_else(|| users::ROOT.into());
+    let mut body = vec![
+        label(k, "Owner"),
+        text(s.user_name(&owner)).font(k.ty.ui).color(k.c.text_base),
+        label(k, "Shared with"),
+    ];
+    for u in s.users.iter().filter(|u| u.id != owner) {
+        let id = u.id.clone();
+        body.push(
+            toggle_row(
+                k,
+                &u.name,
+                &u.id,
+                None,
+                e.shared.contains(&u.id),
+                move |s: &mut App| s.toggle_shared(&id),
+            )
+            .key(format!("share/{}", u.id)),
+        );
+    }
+    if s.users.iter().all(|u| u.id == owner) {
+        body.push(
+            text("There are no other users yet. Add them in Users.")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    }
+    let save = Button::new("Save")
+        .variant(ButtonVariant::Contrast)
+        .on_press(|s: &mut App| s.save_sharing())
+        .build(k);
+    let name = s
+        .bots
+        .get(&e.slug)
+        .map_or(e.slug.as_str(), |b| b.name.as_str());
+    modal(
+        "sharing",
+        &format!("Share {name}"),
+        Some(
+            "People a bot is shared with can use it: read and edit its files, start its runs, and change its schedule and settings. Only its owner or root can change sharing or delete it.",
+        ),
+        body,
+        vec![cancel(k), save],
+        k,
+        layer,
+    );
 }
 
 fn modal(
@@ -1033,5 +1276,11 @@ pub(super) fn dialogs(s: &App, k: &Kit, layer: &mut Vec<El>) {
             );
         }
         None => {}
+    }
+    if let Some(e) = &s.users_edit {
+        users_dialog(s, e, k, layer);
+    }
+    if let Some(e) = &s.sharing_edit {
+        sharing_dialog(s, e, k, layer);
     }
 }
