@@ -118,6 +118,8 @@ struct App {
     new_purpose: TextEdit,
     /// The new name being typed for the open bot; the screen shows while it is.
     rename: Option<TextEdit>,
+    /// The "Run now" prompt being written for a bot: its slug and the guidance.
+    run_prompt: Option<(String, TextEdit)>,
     confirm_delete: bool,
     toast: Option<(String, bool)>,
     toast_until: Option<f64>,
@@ -221,6 +223,7 @@ fn init() -> App {
         new_name: TextEdit::new(""),
         new_purpose: TextEdit::new(""),
         rename: None,
+        run_prompt: None,
         confirm_delete: false,
         toast: None,
         toast_until: None,
@@ -315,6 +318,7 @@ impl App {
         self.files_error = None;
         self.composer = TextEdit::new("");
         self.confirm_delete = false;
+        self.run_prompt = None;
         self.next_chat_poll = 0.0;
         self.reload_files();
     }
@@ -535,6 +539,7 @@ impl App {
         self.pending.clear();
         self.browser = None;
         self.server_error = None;
+        self.run_prompt = None;
         self.screen = Screen::Bots;
     }
 
@@ -594,6 +599,40 @@ impl App {
                 (!msg.is_empty()).then_some(msg),
             );
         }
+    }
+
+    /// Opens the "Run now" prompt for the open bot, with any half-typed message already in it.
+    fn prompt_run(&mut self) {
+        let Some(slug) = self.selected().map(str::to_string) else {
+            return;
+        };
+        let mut edit = self.composer.clone();
+        edit.focused = true;
+        self.run_prompt = Some((slug, edit));
+    }
+
+    /// Starts the run from the "Run now" prompt, the typed guidance becoming the user's
+    /// message.
+    fn start_prompted_run(&mut self) {
+        let Some((slug, edit)) = self.run_prompt.take() else {
+            return;
+        };
+        if let Some(bot) = self.bots.get(&slug)
+            && (self.is_running(bot) || self.starting.contains_key(&slug))
+        {
+            self.notify(
+                "This bot already has a run going — wait for it to finish.",
+                true,
+            );
+            return;
+        }
+        let text = edit.text.trim().to_string();
+        self.composer = TextEdit::new("");
+        self.start_run(
+            slug,
+            "started by the user".into(),
+            (!text.is_empty()).then_some(text),
+        );
     }
 
     fn send_composer(&mut self) {
@@ -1157,6 +1196,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         (None, _) => connect_screen(s, &k),
         (Some(_), _) if s.rename.is_some() => rename_screen(s, &k),
         (Some(_), _) if s.picker.is_some() => model_screen(s, &k),
+        (Some(_), _) if s.run_prompt.is_some() => run_prompt_screen(s, &k),
         (Some(_), Screen::Bots) => bots_screen(s, &k),
         (Some(_), Screen::NewBot) => new_bot_screen(s, &k),
         (Some(_), Screen::Bot(slug)) => match s.bots.get(slug) {
@@ -1524,6 +1564,51 @@ fn rename_screen(s: &App, k: &Kit) -> El {
         .child(scroller(body))
 }
 
+/// The "Run now" prompt: what the run should focus on before it starts.
+fn run_prompt_screen(s: &App, k: &Kit) -> El {
+    let Some((slug, edit)) = &s.run_prompt else {
+        return el();
+    };
+    let name = s.bots.get(slug).map_or(slug.as_str(), |b| b.name.as_str());
+    let area = TextArea::new(edit)
+        .placeholder("What should this run focus on?")
+        .auto_grow(3, 10)
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.run_prompt.as_mut().expect("run prompt open").1)
+        .build(k);
+    let body = col()
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .child(muted(
+            k,
+            "What you type becomes your message to the bot. Leave it empty to start a plain run.",
+        ))
+        .child(area)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut App| s.run_prompt = None)
+                        .build(k),
+                )
+                .child(
+                    Button::new("Start run")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut App| s.start_prompted_run())
+                        .build(k),
+                ),
+        );
+    col()
+        .w_full()
+        .h_full()
+        .child(header(k, &format!("Run {name}"), true, Vec::new()))
+        .child(scroller(body))
+}
+
 fn bot_screen(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
     let delete = small("Delete", ButtonVariant::GhostFaint)
         .on_press(|s: &mut App| s.confirm_delete = true)
@@ -1722,7 +1807,7 @@ fn run_tab(s: &App, k: &Kit, slug: &str, bot: &Bot) -> El {
         actions = actions.child(
             small("Run now", ButtonVariant::Outline)
                 .disabled(s.starting.contains_key(slug))
-                .on_press(|s: &mut App| s.run_now())
+                .on_press(|s: &mut App| s.prompt_run())
                 .build(k),
         );
     }
